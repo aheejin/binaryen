@@ -330,6 +330,7 @@ struct OwnershipTracker {
     bool usedByPrimary = false;
   };
 
+  std::unordered_map<Name, ItemInfo> functions;
   std::unordered_map<Name, ItemInfo> tables;
   std::unordered_map<Name, ItemInfo> memories;
   std::unordered_map<Name, ItemInfo> globals;
@@ -338,7 +339,9 @@ struct OwnershipTracker {
   std::unordered_map<Name, ItemInfo> elementSegments;
 
   template<typename T> std::unordered_map<Name, ItemInfo>& getMap() {
-    if constexpr (std::is_same_v<T, Table>) {
+    if constexpr (std::is_same_v<T, Function>) {
+      return functions;
+    } else if constexpr (std::is_same_v<T, Table>) {
       return tables;
     } else if constexpr (std::is_same_v<T, Memory>) {
       return memories;
@@ -575,7 +578,10 @@ void ModuleSplitter::classifyFunctions() {
     configSecondaryFuncs.insert(funcs.begin(), funcs.end());
   }
   for (auto& func : primary.functions) {
-    if (func->imported() || !configSecondaryFuncs.contains(func->name) ||
+    if (func->imported()) {
+      continue;
+    }
+    if (!configSecondaryFuncs.contains(func->name) ||
         segmentReferrers.contains(func->name)) {
       primaryFuncs.insert(func->name);
     } else {
@@ -961,6 +967,8 @@ void ModuleSplitter::computeUsedItems() {
         tracker.insert<ElementSegment>(cast->field, &module);                  \
         break;                                                                 \
       case ModuleItemKind::Function:                                           \
+        tracker.insert<Function>(cast->field, &module);                        \
+        break;                                                                 \
       case ModuleItemKind::Invalid:                                            \
         break;                                                                 \
     }                                                                          \
@@ -989,6 +997,9 @@ void ModuleSplitter::computeUsedItems() {
   // don't have exports, so this only applies to the primary module.
   for (auto& ex : primary.exports) {
     switch (ex->kind) {
+      case ExternalKind::Function:
+        tracker.insert<Function>(*ex->getInternalName(), &primary);
+        break;
       case ExternalKind::Global:
         tracker.insert<Global>(*ex->getInternalName(), &primary);
         break;
@@ -1004,6 +1015,9 @@ void ModuleSplitter::computeUsedItems() {
       default:
         break;
     }
+  }
+  if (primary.start.is()) {
+    tracker.insert<Function>(primary.start, &primary);
   }
 
   // We need to assume the dispatch table and its base global are used in the
@@ -1187,12 +1201,12 @@ void ModuleSplitter::computeUsedItems() {
     }
   }
 
-  // Compute the transitive closure of globals referenced in other globals'
-  // initializers. WebAssembly validation requires that global initializers only
-  // refer to previously defined globals. Therefore, `primary.globals` is
-  // guaranteed to be topologically sorted with respect to its internal
-  // dependencies. By iterating in reverse, we are guaranteed to process
-  // dependent globals before the globals they depend on, allowing us to
+  // Compute the transitive closure of globals (and functions) referenced in
+  // globals' initializers. WebAssembly validation requires that global
+  // initializers only refer to previously defined globals. Therefore,
+  // `primary.globals` is guaranteed to be topologically sorted with respect to
+  // its internal dependencies. By iterating in reverse, we are guaranteed to
+  // process dependent globals before the globals they depend on, allowing us to
   // propagate ownership in a single pass.
   for (auto it = primary.globals.rbegin(); it != primary.globals.rend(); ++it) {
     auto& global = *it;
@@ -1200,35 +1214,39 @@ void ModuleSplitter::computeUsedItems() {
       continue;
     }
     auto gets = FindAll<GlobalGet>(global->init).list;
-    if (gets.empty()) {
+    auto refs = FindAll<RefFunc>(global->init).list;
+    if (gets.empty() && refs.empty()) {
       continue;
     }
 
+    auto markDepsInModule = [&](Module* mod) {
+      for (auto* get : gets) {
+        tracker.insert<Global>(get->name, mod);
+      }
+      for (auto* ref : refs) {
+        tracker.insert<Function>(ref->func, mod);
+      }
+    };
+
     // In case of mutable globals or immutable globals with generative
     // initializers (e.g. struct.new), we cannot have multiple copies. Compute
-    // the 'owner' of the global and insert its dependent globals there.
+    // the 'owner' of the global and insert its dependencies there.
     if (!canCopyGlobal(global.get(), primary)) {
       if (Module* owner = tracker.getOwner<Global>(global->name)) {
-        for (auto* get : gets) {
-          tracker.insert<Global>(get->name, owner);
-        }
+        markDepsInModule(owner);
       }
       continue;
     }
 
     // In case of copyable immutable globals, we can have multiple copies of
     // them. To reduce the primary module size, we just copy the globals to all
-    // secondary modules using them. So here we insert the dependent globals in
-    // all using modules.
+    // secondary modules using them. So here we insert the dependencies in all
+    // using modules.
     if (tracker.isUsedByPrimary<Global>(global->name)) {
-      for (auto* get : gets) {
-        tracker.insert<Global>(get->name, &primary);
-      }
+      markDepsInModule(&primary);
     }
     for (Module* sec : tracker.getUsingSecondaries<Global>(global->name)) {
-      for (auto* get : gets) {
-        tracker.insert<Global>(get->name, sec);
-      }
+      markDepsInModule(sec);
     }
   }
 }
@@ -1241,8 +1259,9 @@ void ModuleSplitter::shareImportableItems() {
   // 2. If an item is used by only a single secondary module, move the item to
   //    that secondary module. If an item is used by multiple modules (including
   //    the primary and secondary modules), export the item from the primary and
-  //    import it from the using secondary modules. (except for non-generative
-  //    immutable globals, which we just copy to using secondary modules)
+  //    import it from the using secondary modules. (except for imported
+  //    functions and non-generative immutable globals, which we just copy to
+  //    using secondary modules)
   auto shareElements = [&](auto& elements,
                            auto copyElement,
                            auto removeElements,
@@ -1251,9 +1270,14 @@ void ModuleSplitter::shareImportableItems() {
     std::unordered_set<Name> elementsToRemove;
     for (auto& element : elements) {
       using T = std::remove_pointer_t<decltype(element.get())>;
-      bool isCopyableGlobal = false;
-      if constexpr (std::is_same_v<T, Global>) {
-        isCopyableGlobal = canCopyGlobal(element.get(), primary);
+      bool canCopy = false;
+      if constexpr (std::is_same_v<T, Function>) {
+        if (!element->imported()) {
+          continue;
+        }
+        canCopy = true;
+      } else if constexpr (std::is_same_v<T, Global>) {
+        canCopy = canCopyGlobal(element.get(), primary);
       }
 
       if (tracker.isUnused<T>(element->name)) {
@@ -1265,11 +1289,11 @@ void ModuleSplitter::shareImportableItems() {
         auto* secondary = tracker.getUsingSecondaries<T>(element->name)[0];
         copyElement(element.get(), *secondary);
         elementsToRemove.insert(element->name);
-      } else if (isCopyableGlobal) {
-        // If this element is a copyable immutable global, copy it to all using
-        // secondary modules to reduce the primary module size, because we can
-        // have multiple copies. If it is not used in the primary module, remove
-        // it from there.
+      } else if (canCopy) {
+        // If this element is copyable (an imported function or a copyable
+        // immutable global), copy it to all using secondary modules to reduce
+        // the primary module size, because we can have multiple copies. If it
+        // is not used in the primary module, remove it from there.
         if (!tracker.isUsedByPrimary<T>(element->name)) {
           elementsToRemove.insert(element->name);
         }
@@ -1298,6 +1322,11 @@ void ModuleSplitter::shareImportableItems() {
     (primary.*removeElements)(
       [&](auto* element) { return elementsToRemove.count(element->name); });
   };
+
+  shareElements(
+    primary.functions,
+    [](Function* f, Module& out) { return ModuleUtils::copyFunction(f, out); },
+    &Module::removeFunctions);
 
   shareElements(primary.memories,
                 ModuleUtils::copyMemory,
@@ -1493,8 +1522,10 @@ void ModuleSplitter::exportImportCalledPrimaryFunctions() {
     ModuleUtils::ParallelFunctionAnalysis<CalledPrimaryToModules> callCollector(
       *secondary,
       [&](Function* func, CalledPrimaryToModules& calledPrimaryToModules) {
-        CallCollector(primaryFuncs, calledPrimaryToModules)
-          .walkFunctionInModule(func, secondary);
+        if (!func->imported()) {
+          CallCollector(primaryFuncs, calledPrimaryToModules)
+            .walkFunctionInModule(func, secondary);
+        }
       });
 
     CalledPrimaryToModules calledPrimaryToModules;
@@ -1615,7 +1646,14 @@ void ModuleSplitter::setupTablePatching() {
           secondaryElems.push_back(ref);
           ++replacement;
         } else if (auto* get = primarySeg->data[i]->dynCast<RefFunc>()) {
-          exportImportFunction(get->func, {&secondary});
+          auto* primaryFunc = primary.getFunction(get->func);
+          if (primaryFunc->imported()) {
+            if (!secondary.getFunctionOrNull(get->func)) {
+              ModuleUtils::copyFunction(primaryFunc, secondary);
+            }
+          } else {
+            exportImportFunction(get->func, {&secondary});
+          }
           auto* copied =
             ExpressionManipulator::copy(primarySeg->data[i], secondary);
           secondaryElems.push_back(copied);
