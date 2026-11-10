@@ -867,6 +867,7 @@ void ModuleSplitter::shareDispatchTable(Module* secondary) {
   } else {
     secondaryTable =
       ModuleUtils::copyTable(tableManager.dispatchTable, *secondary);
+    secondaryTable->init = nullptr;
     makeImportExport(*tableManager.dispatchTable,
                      *secondaryTable,
                      "table",
@@ -878,6 +879,7 @@ void ModuleSplitter::shareDispatchTable(Module* secondary) {
       secondary->getGlobalOrNull(tableManager.dispatchBase.global);
     if (!secondaryGlobal) {
       secondaryGlobal = ModuleUtils::copyGlobal(primaryGlobal, *secondary);
+      secondaryGlobal->init = nullptr;
       makeImportExport(
         *primaryGlobal, *secondaryGlobal, "global", ExternalKind::Global);
     }
@@ -1284,6 +1286,10 @@ void ModuleSplitter::shareImportableItems() {
           for (auto* secondary :
                tracker.getUsingSecondaries<T>(element->name)) {
             auto* secondaryElement = copyElement(element.get(), *secondary);
+            if constexpr (std::is_same_v<T, Global> ||
+                          std::is_same_v<T, Table>) {
+              secondaryElement->init = nullptr;
+            }
             makeImportExport(*element, *secondaryElement, exportName, kind);
           }
         }
