@@ -5048,6 +5048,12 @@ void validateImports(Module& module, ValidationInfo& info) {
     }
     info.shouldBeFalse(
       curr->type.isTuple(), curr->name, "Imported global cannot be tuple");
+    info.shouldBeTrue(
+      !curr->init, curr->name, "Imported global cannot have init");
+  });
+  ModuleUtils::iterImportedTables(module, [&](Table* curr) {
+    info.shouldBeTrue(
+      !curr->init, curr->name, "Imported table cannot have init");
   });
 }
 
