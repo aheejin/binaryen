@@ -132,8 +132,12 @@ inline Name getValidNameGivenExisting(Name root, const T& existingNames) {
 
 class MinifiedNameGenerator {
   size_t state = 0;
+  bool jsCompatible = true;
 
 public:
+  explicit MinifiedNameGenerator(bool jsCompatible = true)
+    : jsCompatible(jsCompatible) {}
+
   // Get a fresh minified name.
   std::string getName();
 };

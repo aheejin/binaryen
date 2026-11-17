@@ -492,6 +492,7 @@ struct ModuleSplitter {
 
   ModuleSplitter(Module& primary, const Config& config)
     : config(config), primary(primary), tableManager(primary, secondaries),
+      minified(config.usePlaceholders),
       exportedPrimaryFuncs(initExportedPrimaryFuncs(primary)),
       exportedPrimaryItems(initExportedPrimaryItems(primary)),
       tracker(primary) {

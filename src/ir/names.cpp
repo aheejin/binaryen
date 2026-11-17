@@ -46,7 +46,36 @@ static std::string validInitialChars =
 static std::string validLaterChars =
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$0123456789";
 
+static const std::string& getFull1ByteAlphabet() {
+  static const std::string chars = [] {
+    std::string s = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$";
+    std::unordered_set<char> used(s.begin(), s.end());
+    for (int c = 1; c <= 0x7f; ++c) {
+      if (!used.contains(char(c))) {
+        s.push_back(char(c));
+      }
+    }
+    return s;
+  }();
+  return chars;
+}
+
 std::string MinifiedNameGenerator::getName() {
+  if (!jsCompatible) {
+    const auto& chars = getFull1ByteAlphabet();
+    const size_t base = chars.size();
+    size_t n = state++;
+    std::string res;
+    while (true) {
+      res.push_back(chars[n % base]);
+      if (n < base) {
+        break;
+      }
+      n = n / base - 1;
+    }
+    return res;
+  }
+
   std::string name;
   do {
     size_t n = state++;
