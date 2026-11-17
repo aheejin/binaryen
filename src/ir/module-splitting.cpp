@@ -1130,6 +1130,135 @@ void ModuleSplitter::computeUsedItems() {
     }
   });
 
+  // When `--no-placeholders` is used, split mixed-owner active `funcref`
+  // element segments on non-dispatch tables (whose slots are written at most
+  // once) into contiguous single-owner sub-segments so each secondary module
+  // initializes its own slots directly instead of forcing trampolines into the
+  // primary module.
+  if (!config.usePlaceholders) {
+    std::unordered_set<Name> tablesWithDynamicSeg;
+    std::unordered_map<Name, std::unordered_map<Index, uint32_t>> slotWrites;
+    ModuleUtils::iterActiveElementSegments(primary, [&](ElementSegment* seg) {
+      if (auto* c = seg->offset->dynCast<Const>()) {
+        Index base = c->value.getInteger();
+        auto& writes = slotWrites[seg->table];
+        for (Index i = 0; i < seg->data.size(); ++i) {
+          writes[base + i]++;
+        }
+      } else {
+        tablesWithDynamicSeg.insert(seg->table);
+      }
+    });
+
+    std::unordered_set<Name> segsToRemove;
+    std::vector<std::unique_ptr<ElementSegment>> newSubSegs;
+
+    ModuleUtils::iterActiveElementSegments(primary, [&](ElementSegment* seg) {
+      if (!seg->type.isFunction() ||
+          (tableManager.dispatchTable &&
+           seg->table == tableManager.dispatchTable->name) ||
+          tracker.getOwner<Table>(seg->table) != &primary ||
+          !tracker.isUnused<ElementSegment>(seg->name) ||
+          tablesWithDynamicSeg.contains(seg->table) ||
+          !seg->offset->is<Const>() || mayTrap(seg)) {
+        return;
+      }
+      Table* table = primary.getTable(seg->table);
+      bool canDropNull = !table->imported() && !table->init;
+      Index base = seg->offset->cast<Const>()->value.getInteger();
+      const auto& writes = slotWrites[seg->table];
+
+      // 0 = primary, 1 + secIdx = secondary, UINT32_MAX = null
+      constexpr Index kNullOwner = std::numeric_limits<Index>::max();
+      SmallVector<Index, 8> itemOwners;
+      SmallVector<Index, 2> distinctNonNull;
+      for (Index i = 0; i < seg->data.size(); ++i) {
+        if (writes.at(base + i) > 1) {
+          return;
+        }
+        Expression* item = seg->data[i];
+        if (item->is<GlobalGet>()) {
+          return;
+        }
+        if (item->is<RefNull>()) {
+          itemOwners.push_back(kNullOwner);
+          continue;
+        }
+        auto* ref = item->dynCast<RefFunc>();
+        if (!ref) {
+          return;
+        }
+        Index m = 0;
+        if (auto it = funcToSecondaryIndex.find(ref->func);
+            it != funcToSecondaryIndex.end()) {
+          m = it->second + 1;
+        }
+        itemOwners.push_back(m);
+        if (std::find(distinctNonNull.begin(), distinctNonNull.end(), m) ==
+            distinctNonNull.end()) {
+          distinctNonNull.push_back(m);
+        }
+      }
+
+      if (distinctNonNull.size() <= 1) {
+        return;
+      }
+
+      segsToRemove.insert(seg->name);
+      Index runStart = 0;
+      Index runOwner = kNullOwner;
+      std::vector<Expression*> runData;
+      auto flushRun = [&]() {
+        if (runData.empty()) {
+          return;
+        }
+        auto* off = Builder(primary).makeConst(
+          Literal::makeFromInt32(runStart, table->addressType));
+        auto sub = std::make_unique<ElementSegment>(
+          seg->table, off, seg->type, runData);
+        newSubSegs.push_back(std::move(sub));
+        runData.clear();
+        runOwner = kNullOwner;
+      };
+
+      for (Index i = 0; i < seg->data.size(); ++i) {
+        Index ow = itemOwners[i];
+        if (ow == kNullOwner) {
+          if (canDropNull) {
+            flushRun();
+          } else {
+            if (runData.empty()) {
+              runStart = base + i;
+              runOwner = 0;
+            }
+            runData.push_back(seg->data[i]);
+          }
+          continue;
+        }
+        if (!runData.empty() && runOwner != ow) {
+          flushRun();
+        }
+        if (runData.empty()) {
+          runStart = base + i;
+          runOwner = ow;
+        }
+        runData.push_back(seg->data[i]);
+      }
+      flushRun();
+    });
+
+    if (!segsToRemove.empty()) {
+      primary.removeElementSegments(
+        [&](ElementSegment* s) { return segsToRemove.contains(s->name); });
+      for (auto& sub : newSubSegs) {
+        Name name = Names::getValidElementSegmentName(
+          primary, Name::fromInt(primary.elementSegments.size()));
+        sub->setName(name, false);
+        primary.addElementSegment(std::move(sub));
+      }
+    }
+  }
+
   ModuleUtils::iterActiveElementSegments(primary, [&](ElementSegment* segment) {
     Module* owner = tracker.getOwner<Table>(segment->table);
 
