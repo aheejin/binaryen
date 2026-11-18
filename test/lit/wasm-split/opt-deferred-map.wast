@@ -49,12 +49,7 @@
  ;; CHECK-NEXT:    (i32.const 100)
  ;; CHECK-NEXT:   )
  ;; CHECK-NEXT:   (struct.get $box 0
- ;; CHECK-NEXT:    (block (result (ref $box))
- ;; CHECK-NEXT:     (drop
- ;; CHECK-NEXT:      (call $get_box_m1)
- ;; CHECK-NEXT:     )
- ;; CHECK-NEXT:     (global.get $g_m1)
- ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (call $get_box_m1)
  ;; CHECK-NEXT:   )
  ;; CHECK-NEXT:  )
  ;; CHECK-NEXT: )
@@ -99,15 +94,7 @@
  ;; CHECK-NEXT:    (i32.const 100)
  ;; CHECK-NEXT:   )
  ;; CHECK-NEXT:  )
- ;; CHECK-NEXT:  (drop
- ;; CHECK-NEXT:   (block (result (ref $box))
- ;; CHECK-NEXT:    (drop
- ;; CHECK-NEXT:     (call $get_box_m1)
- ;; CHECK-NEXT:    )
- ;; CHECK-NEXT:    (global.get $g_m1)
- ;; CHECK-NEXT:   )
- ;; CHECK-NEXT:  )
- ;; CHECK-NEXT:  (global.get $g_m1)
+ ;; CHECK-NEXT:  (call $get_box_m1)
  ;; CHECK-NEXT: )
  (func $caller_m3 (export "caller_m3") (result (ref $box))
   (drop (call $inline_m1))

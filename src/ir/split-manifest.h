@@ -173,15 +173,15 @@ struct SplitManifest {
 };
 
 // Computes which non-copyable globals (mutable or generative immutable globals)
-// currently belong to a single secondary module, so interprocedural passes do
-// not propagate `global.get`/`global.set` of those globals into other modules
-// (which would force `wasm-split` to hoist them and their imports into the
-// primary module).
+// are owned by a secondary module (either a sole secondary user, or a common
+// secondary dominator when a deferred map is available), so interprocedural
+// passes only propagate `global.get`/`global.set` of those globals into modules
+// dominated by their secondary owner.
 struct NonCopyableGlobalOwners {
   std::shared_ptr<const SplitManifest> manifest;
-  // Maps a non-copyable global name -> its sole secondary owner module name
+  // Maps a non-copyable global name -> its secondary owner module name
   // (`mod.is()` is always true).
-  std::unordered_map<Name, Name> singleSecOwner;
+  std::unordered_map<Name, Name> secOwner;
 
   static bool isNonCopyableGlobal(Global* g, Module& wasm) {
     return !g->imported() &&
@@ -196,18 +196,101 @@ struct NonCopyableGlobalOwners {
     }
     auto res = std::make_unique<NonCopyableGlobalOwners>();
     res->manifest = manifest;
+    const DeferredMap* dmap = manifest->deferredMap.get();
 
-    enum State : uint8_t { Unused, Single, Multi };
+    enum State : uint8_t { Unused, SingleSec, Bitset, PrimaryOrNoDom };
     struct Usage {
       State state = Unused;
-      Name owner; // valid when state == Single (`Name()` means primary)
+      Name singleMod;
+      std::vector<uint64_t> bits;
 
-      void addModule(Name mod) {
+      const DeferredMap::ModuleInfo* lookupInfo(const DeferredMap* dmap,
+                                                Name mod) const {
+        if (!dmap) {
+          return nullptr;
+        }
+        Name norm = DeferredMap::normalizeModuleName(mod);
+        auto it = dmap->modules.find(norm);
+        if (it == dmap->modules.end() || it->second.popcount == 0) {
+          return nullptr;
+        }
+        return &it->second;
+      }
+
+      void addModule(Name mod, const DeferredMap* dmap) {
+        if (state == PrimaryOrNoDom) {
+          return;
+        }
+        if (!mod.is()) {
+          state = PrimaryOrNoDom;
+          bits.clear();
+          return;
+        }
         if (state == Unused) {
-          state = Single;
-          owner = mod;
-        } else if (state == Single && owner != mod) {
-          state = Multi;
+          state = SingleSec;
+          singleMod = mod;
+          return;
+        }
+        if (state == SingleSec) {
+          if (singleMod == mod) {
+            return;
+          }
+          const auto* info1 = lookupInfo(dmap, singleMod);
+          const auto* info2 = lookupInfo(dmap, mod);
+          if (!info1 || !info2) {
+            state = PrimaryOrNoDom;
+            return;
+          }
+          state = Bitset;
+          bits = info1->bits;
+          for (size_t w = 0; w < bits.size(); ++w) {
+            bits[w] |= info2->bits[w];
+          }
+          return;
+        }
+        assert(state == Bitset);
+        const auto* info = lookupInfo(dmap, mod);
+        if (!info) {
+          state = PrimaryOrNoDom;
+          bits.clear();
+          return;
+        }
+        for (size_t w = 0; w < bits.size(); ++w) {
+          bits[w] |= info->bits[w];
+        }
+      }
+
+      void mergeFrom(const Usage& other, const DeferredMap* dmap) {
+        if (state == PrimaryOrNoDom || other.state == Unused) {
+          return;
+        }
+        if (other.state == PrimaryOrNoDom) {
+          state = PrimaryOrNoDom;
+          bits.clear();
+          return;
+        }
+        if (other.state == SingleSec) {
+          addModule(other.singleMod, dmap);
+          return;
+        }
+        assert(other.state == Bitset);
+        assert(dmap);
+        if (state == Unused) {
+          state = Bitset;
+          bits = other.bits;
+          return;
+        }
+        if (state == SingleSec) {
+          const auto* info1 = lookupInfo(dmap, singleMod);
+          if (!info1) {
+            state = PrimaryOrNoDom;
+            return;
+          }
+          state = Bitset;
+          bits = info1->bits;
+        }
+        for (size_t w = 0; w < bits.size(); ++w) {
+          bits[w] |= other.bits[w];
         }
       }
     };
@@ -235,7 +318,7 @@ struct NonCopyableGlobalOwners {
       }
       Name owner = manifest->getFuncOwner(func->name);
       for (Name g : funcScan.map[func.get()]) {
-        usages[g].addModule(owner);
+        usages[g].addModule(owner, dmap);
       }
     }
 
@@ -246,13 +329,13 @@ struct NonCopyableGlobalOwners {
       std::unordered_set<Name> gs;
       GlobalRefScanner(gs).walk(expr);
       for (Name g : gs) {
-        usages[g].addModule(Name());
+        usages[g].addModule(Name(), dmap);
       }
     };
 
     for (auto& ex : wasm.exports) {
       if (ex->kind == ExternalKind::Global) {
-        usages[*ex->getInternalName()].addModule(Name());
+        usages[*ex->getInternalName()].addModule(Name(), dmap);
       }
     }
     for (auto& table : wasm.tables) {
@@ -270,7 +353,7 @@ struct NonCopyableGlobalOwners {
       std::unordered_set<Name> gs;
       GlobalRefScanner(gs).walk(expr);
       for (Name g : gs) {
-        usages[g].addModule(mod);
+        usages[g].addModule(mod, dmap);
       }
     };
     for (auto& seg : wasm.elementSegments) {
@@ -301,12 +384,7 @@ struct NonCopyableGlobalOwners {
         if (d == g->name) {
           continue;
         }
-        auto& du = usages[d];
-        if (parentUsage.state == Multi) {
-          du.state = Multi;
-        } else if (parentUsage.state == Single) {
-          du.addModule(parentUsage.owner);
-        }
+        usages[d].mergeFrom(parentUsage, dmap);
       }
     }
 
@@ -315,9 +393,17 @@ struct NonCopyableGlobalOwners {
         continue;
       }
       auto uit = usages.find(g->name);
-      if (uit != usages.end() && uit->second.state == Single &&
-          uit->second.owner.is()) {
-        res->singleSecOwner[g->name] = uit->second.owner;
+      if (uit == usages.end()) {
+        continue;
+      }
+      const auto& u = uit->second;
+      if (u.state == SingleSec && u.singleMod.is()) {
+        res->secOwner[g->name] = u.singleMod;
+      } else if (u.state == Bitset && manifest->domIndex) {
+        if (auto cand =
+              manifest->domIndex->findSecondaryDominatorFromBits(u.bits)) {
+          res->secOwner[g->name] = cand->origName;
+        }
       }
     }
 
@@ -325,15 +411,13 @@ struct NonCopyableGlobalOwners {
   }
 
   bool canEmitInFunc(Name global, Name func) const {
-    if (auto it = singleSecOwner.find(global); it != singleSecOwner.end()) {
-      return manifest->getFuncOwner(func) == it->second;
+    if (auto it = secOwner.find(global); it != secOwner.end()) {
+      return manifest->dominates(it->second, manifest->getFuncOwner(func));
     }
     return true;
   }
-
 };
 
 } // namespace wasm
 
 #endif // wasm_ir_split_manifest_h
-
