@@ -18,6 +18,7 @@
 #include "element-utils.h"
 #include "find_all.h"
 #include "module-utils.h"
+#include "split-manifest.h"
 
 namespace wasm::TableUtils {
 
@@ -79,7 +80,9 @@ bool usesExpressions(ElementSegment* curr, Module* module) {
   return !allElementsRefFunc || hasSpecializedType;
 }
 
-TableInfoMap computeTableInfo(Module& wasm, bool initialContentsImmutable) {
+TableInfoMap computeTableInfo(Module& wasm,
+                              bool initialContentsImmutable,
+                              const PassOptions* options) {
   // Set up the initial info.
   TableInfoMap tables;
   if (wasm.tables.empty()) {
@@ -89,6 +92,21 @@ TableInfoMap computeTableInfo(Module& wasm, bool initialContentsImmutable) {
     tables[table->name].initialContentsImmutable = initialContentsImmutable;
     tables[table->name].flatTable =
       std::make_unique<TableUtils::FlatTable>(wasm, *table);
+  }
+
+  // If a split-manifest is provided, tables initialized by manifest-tracked
+  // non-function secondary active element segments do not have those slots
+  // populated until the owning secondary module loads.
+  if (options) {
+    if (auto manifest = SplitManifest::load(*options)) {
+      for (auto& seg : wasm.elementSegments) {
+        if (seg->isActive() && !seg->type.isFunction() &&
+            manifest->getElemOwner(seg->name).is()) {
+          tables[seg->table].hasSet = true;
+          tables[seg->table].initialContentsImmutable = false;
+        }
+      }
+    }
   }
 
   // Next, look at the imports and exports.

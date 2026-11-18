@@ -98,6 +98,7 @@
 //
 
 #include "ir/manipulation.h"
+#include "ir/find_all.h"
 #include "ir/module-utils.h"
 #include "ir/names.h"
 #include "ir/utils.h"
@@ -708,9 +709,11 @@ int main(int argc, const char* argv[]) {
 
   // We can write wasm-split manifests that can later be fed to wasm-split to
   // split the merged module back up along the lines of the original modules.
-  // Map modules to their functions so we can write the manifest.
+  // Map modules to their functions and non-function active element segments so
+  // we can write the manifest.
   std::string manifestFile;
   std::unordered_map<Name, std::vector<Name>> moduleFuncs;
+  std::unordered_map<Name, std::vector<Name>> moduleElems;
 
   const std::string WasmMergeOption = "wasm-merge options";
 
@@ -904,6 +907,13 @@ Input source maps can be specified by adding an -ism option right after the modu
             merged.getFunction(func->name)->hasExplicitName = true;
           }
         }
+        auto& elems = moduleElems[inputFileName];
+        for (auto& seg : currModule->elementSegments) {
+          if (seg->isActive() && !seg->type.isFunction()) {
+            elems.push_back(seg->name);
+            merged.getElementSegment(seg->name)->hasExplicitName = true;
+          }
+        }
       }
 
       // Validate after each merged module, when we are in pass-debug mode
@@ -962,13 +972,22 @@ Input source maps can be specified by adding an -ism option right after the modu
     for (size_t i = 1; i < inputFileNames.size(); i++) {
       auto moduleName = inputFileNames[i];
       const auto& funcs = moduleFuncs[moduleName];
-      if (funcs.empty()) {
+      std::vector<Name> liveElems;
+      for (auto elem : moduleElems[moduleName]) {
+        if (merged.getElementSegmentOrNull(elem)) {
+          liveElems.push_back(elem);
+        }
+      }
+      if (funcs.empty() && liveElems.empty()) {
         continue;
       }
 
       manifest << moduleName << "\n";
       for (auto func : funcs) {
         manifest << func << "\n";
+      }
+      for (auto elem : liveElems) {
+        manifest << "elem:" << elem << "\n";
       }
       manifest << "\n";
     }

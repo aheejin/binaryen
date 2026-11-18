@@ -582,7 +582,7 @@ struct Analyzer {
     //       also check for grow without set, which leaves initial entries
     //       fixed.
     if (!tableInfoMap) {
-      tableInfoMap = TableUtils::computeTableInfo(*module);
+      tableInfoMap = TableUtils::computeTableInfo(*module, false, &options);
     }
     if ((*tableInfoMap)[table].mayBeModified()) {
       useCallRefType(type);
