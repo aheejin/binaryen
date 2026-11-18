@@ -1,0 +1,11 @@
+{
+  "pkg:app/main.dart": {
+    "name": "main",
+    "imports": {
+      "1": ["m0.wasm", "m1.wasm", "m2.wasm"],
+      "2": ["m0.wasm", "m1.wasm"],
+      "3": ["m0.wasm", "m3.wasm"],
+      "4": ["m4.wasm"]
+    }
+  }
+}

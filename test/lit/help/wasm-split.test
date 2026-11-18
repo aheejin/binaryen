@@ -54,6 +54,13 @@
 ;; CHECK-NEXT:                                        functions to place in that module, one 
 ;; CHECK-NEXT:                                        per line.
 ;; CHECK-EMPTY:
+;; CHECK-NEXT:   --deferred-map                       [multi-split] JSON file mapping deferred 
+;; CHECK-NEXT:                                        load IDs to lists of secondary modules 
+;; CHECK-NEXT:                                        loaded together, enabling items shared 
+;; CHECK-NEXT:                                        across secondary modules to live in 
+;; CHECK-NEXT:                                        dominating secondary modules instead of 
+;; CHECK-NEXT:                                        the primary module.
+;; CHECK-EMPTY:
 ;; CHECK-NEXT:   --out-prefix                         [multi-split] Prefix prepended to module 
 ;; CHECK-NEXT:                                        names in the manifest file to create 
 ;; CHECK-NEXT:                                        output file names.

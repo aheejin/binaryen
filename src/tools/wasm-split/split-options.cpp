@@ -174,6 +174,17 @@ WasmSplitOptions::WasmSplitOptions()
       {Mode::MultiSplit},
       Options::Arguments::One,
       [&](Options* o, const std::string& argument) { manifestFile = argument; })
+    .add("--deferred-map",
+         "",
+         "JSON file mapping deferred load IDs to lists of secondary modules "
+         "loaded together, enabling items shared across secondary modules to "
+         "live in dominating secondary modules instead of the primary module.",
+         WasmSplitOption,
+         {Mode::MultiSplit},
+         Options::Arguments::One,
+         [&](Options* o, const std::string& argument) {
+           deferredMapFile = argument;
+         })
     .add("--out-prefix",
          "",
          "Prefix prepended to module names in the manifest file to create "

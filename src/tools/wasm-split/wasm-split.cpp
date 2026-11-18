@@ -229,6 +229,9 @@ void setCommonSplitConfigs(ModuleSplitting::Config& config,
   config.passOptions = options.passOptions;
   config.usePlaceholders = options.usePlaceholders;
   config.tablePrimaryCalls = options.tablePrimaryCalls;
+  if (!options.deferredMapFile.empty()) {
+    config.deferredMap = DeferredMap::loadFromFile(options.deferredMapFile);
+  }
   config.minimizeNewExportNames = !options.passOptions.debugInfo;
   if (options.importNamespace) {
     config.importNamespace = *options.importNamespace;
