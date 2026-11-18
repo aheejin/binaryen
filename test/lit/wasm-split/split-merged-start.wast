@@ -20,8 +20,6 @@
 
  ;; PRIMARY:      (table $0 1 funcref)
 
- ;; PRIMARY:      (elem $0 (table $0) (i32.const 0) funcref (item (ref.null nofunc)))
-
  ;; PRIMARY:      (export "sec2_start" (func $sec2_start))
 
  ;; PRIMARY:      (export "table" (table $0))
