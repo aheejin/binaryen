@@ -228,6 +228,7 @@ void setCommonSplitConfigs(ModuleSplitting::Config& config,
                            const WasmSplitOptions& options) {
   config.passOptions = options.passOptions;
   config.usePlaceholders = options.usePlaceholders;
+  config.tablePrimaryCalls = options.tablePrimaryCalls;
   config.minimizeNewExportNames = !options.passOptions.debugInfo;
   if (options.importNamespace) {
     config.importNamespace = *options.importNamespace;

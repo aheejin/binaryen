@@ -142,6 +142,10 @@
 ;; CHECK-NEXT:   --strip-debug                        [split, multi-split, instrument] Strip 
 ;; CHECK-NEXT:                                        debug info (including the names section)
 ;; CHECK-EMPTY:
+;; CHECK-NEXT:   --table-primary-calls                [split, multi-split] Call primary 
+;; CHECK-NEXT:                                        functions from secondary modules via the 
+;; CHECK-NEXT:                                        dispatch table instead of importing them
+;; CHECK-EMPTY:
 ;; CHECK-NEXT:   --traps-never-happen,-tnh            [split, multi-split] Split under the 
 ;; CHECK-NEXT:                                        helpful assumption that no trap is 
 ;; CHECK-NEXT:                                        reached at runtime (from load, div/mod, 

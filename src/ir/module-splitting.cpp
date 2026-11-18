@@ -1626,49 +1626,112 @@ void ModuleSplitter::indirectCallsToSecondaryFunctions() {
 }
 
 void ModuleSplitter::exportImportCalledPrimaryFunctions() {
+  bool useTableForCalls =
+    config.tablePrimaryCalls && !tableManager.dispatchBase.global;
+
   // Find primary functions called/referred to from the secondary modules.
   using CalledPrimaryToModules = std::map<Name, std::set<Module*>>;
-  struct CallCollector : PostWalker<CallCollector> {
+  struct RefAndCallCollector : PostWalker<RefAndCallCollector> {
     const std::unordered_set<Name>& primaryFuncs;
-    CalledPrimaryToModules& calledPrimaryToModules;
-    CallCollector(const std::unordered_set<Name>& primaryFuncs,
-                  CalledPrimaryToModules& calledPrimaryToModules)
-      : primaryFuncs(primaryFuncs),
-        calledPrimaryToModules(calledPrimaryToModules) {}
+    CalledPrimaryToModules& refFuncs;
+    CalledPrimaryToModules& calledFuncs;
+    bool collectCalls;
+    RefAndCallCollector(const std::unordered_set<Name>& primaryFuncs,
+                        CalledPrimaryToModules& refFuncs,
+                        CalledPrimaryToModules& calledFuncs,
+                        bool collectCalls)
+      : primaryFuncs(primaryFuncs), refFuncs(refFuncs),
+        calledFuncs(calledFuncs), collectCalls(collectCalls) {}
     void visitCall(Call* curr) {
-      if (primaryFuncs.contains(curr->target)) {
-        calledPrimaryToModules[curr->target].insert(getModule());
+      if (collectCalls && primaryFuncs.contains(curr->target)) {
+        calledFuncs[curr->target].insert(getModule());
       }
     }
     void visitRefFunc(RefFunc* curr) {
       if (primaryFuncs.contains(curr->func)) {
-        calledPrimaryToModules[curr->func].insert(getModule());
+        refFuncs[curr->func].insert(getModule());
       }
     }
   };
 
+  std::unordered_set<Module*> dispatchTableSecondaries;
   for (auto& secondaryPtr : secondaries) {
     Module* secondary = secondaryPtr.get();
-    ModuleUtils::ParallelFunctionAnalysis<CalledPrimaryToModules> callCollector(
-      *secondary,
-      [&](Function* func, CalledPrimaryToModules& calledPrimaryToModules) {
-        if (!func->imported()) {
-          CallCollector(primaryFuncs, calledPrimaryToModules)
-            .walkFunctionInModule(func, secondary);
-        }
-      });
+    CalledPrimaryToModules refFuncs;
+    CalledPrimaryToModules calledFuncs;
 
-    CalledPrimaryToModules calledPrimaryToModules;
-    for (auto& [_, map] : callCollector.map) {
-      calledPrimaryToModules.merge(map);
+    for (auto& func : secondary->functions) {
+      if (!func->imported()) {
+        RefAndCallCollector(primaryFuncs, refFuncs, calledFuncs, !useTableForCalls)
+          .walkFunctionInModule(func.get(), secondary);
+      }
+    }
+    RefAndCallCollector(primaryFuncs, refFuncs, calledFuncs, !useTableForCalls)
+      .walkModuleCode(secondary);
+
+    // Functions referenced via `ref.func` must always be imported directly.
+    for (auto& [func, modules] : refFuncs) {
+      exportImportFunction(func, modules);
     }
 
-    CallCollector collector(primaryFuncs, calledPrimaryToModules);
-    collector.walkModuleCode(secondary);
+    if (!useTableForCalls) {
+      for (auto& [func, modules] : calledFuncs) {
+        exportImportFunction(func, modules);
+      }
+      continue;
+    }
 
-    // Ensure each called primary function is exported and imported
-    for (auto& [func, modules] : calledPrimaryToModules) {
-      exportImportFunction(func, modules);
+    // Rewrite calls to primary functions (that aren't already imported in this
+    // secondary module due to `ref.func`) into indirect calls through the
+    // shared dispatch table.
+    struct PrimaryCallIndirector : PostWalker<PrimaryCallIndirector> {
+      ModuleSplitter& parent;
+      bool usedTable = false;
+      PrimaryCallIndirector(ModuleSplitter& parent) : parent(parent) {}
+      void visitCall(Call* curr) {
+        if (!parent.primaryFuncs.contains(curr->target)) {
+          return;
+        }
+        Module* secondary = getModule();
+        if (secondary->getFunctionOrNull(curr->target)) {
+          return;
+        }
+        Builder builder(*secondary);
+        auto* func = parent.primary.getFunction(curr->target);
+        auto tableSlot =
+          parent.tableManager.getSlot(curr->target, func->type.getHeapType());
+        replaceCurrent(
+          builder.makeCallIndirect(tableSlot.tableName,
+                                   tableSlot.makeExpr(parent.primary),
+                                   curr->operands,
+                                   func->type.getHeapType(),
+                                   curr->isReturn));
+        usedTable = true;
+      }
+    } rewriter(*this);
+
+    for (auto& func : secondary->functions) {
+      if (!func->imported()) {
+        rewriter.walkFunctionInModule(func.get(), secondary);
+      }
+    }
+    if (rewriter.usedTable) {
+      dispatchTableSecondaries.insert(secondary);
+    }
+  }
+
+  // Sync the dispatch table import (including final initial/max limits after
+  // all slots have been allocated) across all secondary modules using it.
+  if (tableManager.dispatchTable) {
+    for (auto* secondary : dispatchTableSecondaries) {
+      shareDispatchTable(secondary);
+    }
+    for (auto& secondaryPtr : secondaries) {
+      if (auto* t =
+            secondaryPtr->getTableOrNull(tableManager.dispatchTable->name)) {
+        t->initial = tableManager.dispatchTable->initial;
+        t->max = tableManager.dispatchTable->max;
+      }
     }
   }
 }

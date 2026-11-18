@@ -78,6 +78,9 @@ struct Config {
   // false, the original function names will be used (after `newExportPrefix`)
   // as the new export names.
   bool minimizeNewExportNames = false;
+  // Whether secondary modules should call primary functions indirectly via the
+  // shared dispatch table instead of importing each primary function by name.
+  bool tablePrimaryCalls = false;
 };
 
 struct Results {
