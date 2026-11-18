@@ -479,6 +479,7 @@ struct ModuleSplitter {
   // Main splitting steps
   void classifyFunctions();
   void moveSecondaryFunctions();
+  void splitStartFunction();
   void thunkExportedSecondaryFunctions();
   void shareImportableItems();
   void indirectReferencesToSecondaryFunctions();
@@ -493,6 +494,7 @@ struct ModuleSplitter {
       tracker(primary) {
     classifyFunctions();
     moveSecondaryFunctions();
+    splitStartFunction();
     thunkExportedSecondaryFunctions();
     shareImportableItems();
     indirectReferencesToSecondaryFunctions();
@@ -678,6 +680,150 @@ void ModuleSplitter::moveSecondaryFunctions() {
       }
     }
     secondaries.push_back(std::move(secondary));
+  }
+}
+
+void ModuleSplitter::splitStartFunction() {
+  if (!primary.start.is()) {
+    return;
+  }
+  Function* startFunc = primary.getFunction(primary.start);
+  if (startFunc->imported() || !startFunc->body) {
+    return;
+  }
+
+  // Map every secondary function in the split configuration (including
+  // functions forced to remain in `primaryFuncs` by `classifyFunctions()`, e.g.
+  // because they reference segments) to its target secondary index.
+  std::unordered_map<Name, Index> origSecIndex;
+  for (Index i = 0; i < config.secondaryFuncs.size(); ++i) {
+    for (Name fn : config.secondaryFuncs[i]) {
+      if (fn == primary.start) {
+        continue;
+      }
+      if (allSecondaryFuncs.contains(fn)) {
+        origSecIndex[fn] = funcToSecondaryIndex.at(fn);
+      } else if (primaryFuncs.contains(fn)) {
+        origSecIndex[fn] = i;
+      }
+    }
+  }
+
+  auto isSplittableStartCall = [&](Expression* expr) -> Call* {
+    auto* call = expr->dynCast<Call>();
+    if (call && !call->isReturn && call->operands.empty() &&
+        call->type == Type::none && origSecIndex.contains(call->target)) {
+      return call;
+    }
+    return nullptr;
+  };
+
+  std::map<Index, std::vector<Name>> secStartCalls;
+  if (auto* call = isSplittableStartCall(startFunc->body)) {
+    secStartCalls[origSecIndex.at(call->target)].push_back(call->target);
+    startFunc->body = Builder(primary).makeNop();
+  } else if (auto* block = startFunc->body->dynCast<Block>();
+             block && !block->name.is() && block->type == Type::none) {
+    ExpressionList remaining(primary.allocator);
+    for (auto* item : block->list) {
+      if (auto* call = isSplittableStartCall(item)) {
+        secStartCalls[origSecIndex.at(call->target)].push_back(call->target);
+      } else {
+        remaining.push_back(item);
+      }
+    }
+    if (secStartCalls.empty()) {
+      return;
+    }
+    if (remaining.empty()) {
+      startFunc->body = Builder(primary).makeNop();
+    } else if (remaining.size() == 1) {
+      startFunc->body = remaining[0];
+    } else {
+      block->list.swap(remaining);
+    }
+  } else {
+    return;
+  }
+
+  if (startFunc->body->is<Nop>()) {
+    Name oldStart = primary.start;
+    primary.start = Name();
+    bool referenced = exportedPrimaryFuncs.contains(oldStart);
+    auto checkModule = [&](Module& m) {
+      for (auto& f : m.functions) {
+        if (f->imported() || f->name == oldStart) {
+          continue;
+        }
+        for (auto* c : FindAll<Call>(f->body).list) {
+          if (c->target == oldStart) {
+            referenced = true;
+          }
+        }
+        for (auto* r : FindAll<RefFunc>(f->body).list) {
+          if (r->func == oldStart) {
+            referenced = true;
+          }
+        }
+      }
+    };
+    if (!referenced) {
+      for (auto& g : primary.globals) {
+        if (g->init) {
+          for (auto* r : FindAll<RefFunc>(g->init).list) {
+            if (r->func == oldStart) {
+              referenced = true;
+            }
+          }
+        }
+      }
+      for (auto& seg : primary.elementSegments) {
+        for (auto* item : seg->data) {
+          for (auto* r : FindAll<RefFunc>(item).list) {
+            if (r->func == oldStart) {
+              referenced = true;
+            }
+          }
+        }
+      }
+    }
+    if (!referenced) {
+      checkModule(primary);
+      for (auto& sec : secondaries) {
+        checkModule(*sec);
+      }
+    }
+    if (!referenced) {
+      primary.removeFunction(oldStart);
+      primaryFuncs.erase(oldStart);
+    }
+  }
+
+  for (auto& [secIdx, funcs] : secStartCalls) {
+    Module& secondary = *secondaries.at(secIdx);
+    if (funcs.size() == 1 && allSecondaryFuncs.contains(funcs[0])) {
+      secondary.start = funcs[0];
+    } else {
+      Builder builder(secondary);
+      Expression* body = nullptr;
+      if (funcs.size() == 1) {
+        body = builder.makeCall(funcs[0], {}, Type::none);
+      } else {
+        auto* block = builder.makeBlock();
+        for (Name fn : funcs) {
+          block->list.push_back(builder.makeCall(fn, {}, Type::none));
+        }
+        body = block;
+      }
+      Name wrapperName = Names::getValidFunctionName(secondary, "start");
+      auto wrapper = Builder::makeFunction(
+        wrapperName,
+        Type(Signature(Type::none, Type::none), NonNullable, Exact),
+        {},
+        body);
+      secondary.addFunction(std::move(wrapper));
+      secondary.start = wrapperName;
+    }
   }
 }
 
