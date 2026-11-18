@@ -326,11 +326,10 @@ struct InliningState {
 
   bool canInlineInto(Name caller, Name callee) const {
     if (splitManifest && splitManifest->isSecondaryFunc(callee)) {
-      // Do not inline deferred secondary functions across module boundaries, as
-      // that violates deferred loading order and pulls deferred code, globals,
-      // and imports into other modules.
-      return splitManifest->getFuncOwner(caller) ==
-             splitManifest->getFuncOwner(callee);
+      // Only inline a deferred secondary function into the same module or into
+      // another secondary module that its owner dominates.
+      return splitManifest->dominates(splitManifest->getFuncOwner(callee),
+                                      splitManifest->getFuncOwner(caller));
     }
     return true;
   }

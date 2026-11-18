@@ -1,0 +1,16 @@
+m0
+dup_m0
+
+m1
+inline_m1
+get_box_m1
+
+m2
+caller_m2
+dup_m2
+
+m3
+caller_m3
+
+m4
+dup_m4
