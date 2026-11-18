@@ -518,27 +518,19 @@ std::unique_ptr<Module> ModuleSplitter::initSecondary(const Module& primary) {
 }
 
 void ModuleSplitter::classifyFunctions() {
-  if (!config.usePlaceholders) {
-    for (Index i = 0; i < config.secondaryElems.size(); ++i) {
-      for (Name elem : config.secondaryElems[i]) {
-        if (auto* seg = primary.getElementSegmentOrNull(elem);
-            seg && seg->isActive() && !seg->type.isFunction()) {
-          elemToSecondaryIndex[elem] = i;
-        }
-      }
-    }
-  }
-
-  // Find functions that refer to data or element segments. These functions must
-  // remain in the primary module because segments cannot be exported to be
-  // accessed from the secondary module.
-  //
-  // TODO: Investigate other options, such as moving the segments to the
-  // secondary module or replacing the segment-using instructions in the
-  // secondary module with calls to imports.
-  ModuleUtils::ParallelFunctionAnalysis<std::vector<Name>>
+  // Segments cannot be imported or exported across modules. However, if a
+  // passive data or element segment is only referenced by functions belonging
+  // to a single secondary module, both the functions and the passive segment
+  // can safely move together to that secondary module. Only functions
+  // referencing segments shared across multiple modules (or active segments
+  // that remain in the primary module) must be forced into the primary module.
+  struct ReferencedSegments {
+    SmallVector<Name, 2> dataSegs;
+    SmallVector<Name, 2> elemSegs;
+  };
+  ModuleUtils::ParallelFunctionAnalysis<ReferencedSegments>
     segmentReferrerCollector(
-      primary, [&](Function* func, std::vector<Name>& segmentReferrers) {
+      primary, [&](Function* func, ReferencedSegments& refs) {
         if (func->imported()) {
           return;
         }
@@ -546,12 +538,11 @@ void ModuleSplitter::classifyFunctions() {
         struct SegmentReferrerCollector
           : PostWalker<SegmentReferrerCollector,
                        UnifiedExpressionVisitor<SegmentReferrerCollector>> {
-          bool hasSegmentReference = false;
+          ReferencedSegments& refs;
+          SegmentReferrerCollector(ReferencedSegments& refs) : refs(refs) {}
 
           void visitExpression(Expression* curr) {
-
 #define DELEGATE_ID curr->_id
-
 #define DELEGATE_START(id) [[maybe_unused]] auto* cast = curr->cast<id>();
 #define DELEGATE_GET_FIELD(id, field) cast->field
 #define DELEGATE_FIELD_TYPE(id, field)
@@ -566,36 +557,132 @@ void ModuleSplitter::classifyFunctions() {
 #define DELEGATE_FIELD_ADDRESS(id, field)
 
 #define DELEGATE_FIELD_NAME_KIND(id, field, kind)                              \
-  if (kind == ModuleItemKind::DataSegment ||                                   \
-      kind == ModuleItemKind::ElementSegment) {                                \
-    hasSegmentReference = true;                                                \
+  if (cast->field.is()) {                                                      \
+    if (kind == ModuleItemKind::DataSegment) {                                 \
+      refs.dataSegs.push_back(cast->field);                                    \
+    } else if (kind == ModuleItemKind::ElementSegment) {                       \
+      refs.elemSegs.push_back(cast->field);                                    \
+    }                                                                          \
   }
 
 #include "wasm-delegations-fields.def"
           }
         };
-        SegmentReferrerCollector collector;
-        collector.walkFunction(func);
-        if (collector.hasSegmentReference) {
-          segmentReferrers.push_back(func->name);
-        }
+        SegmentReferrerCollector(refs).walkFunction(func);
       });
 
-  std::unordered_set<Name> segmentReferrers;
-  for (auto& [_, referrers] : segmentReferrerCollector.map) {
-    segmentReferrers.insert(referrers.begin(), referrers.end());
+  // 0 = primary, 1 + i = secondary i.
+  std::unordered_map<Name, Index> plannedOwner;
+  for (Index i = 0; i < config.secondaryFuncs.size(); ++i) {
+    for (Name fn : config.secondaryFuncs[i]) {
+      if (fn != primary.start) {
+        plannedOwner[fn] = i + 1;
+      }
+    }
+  }
+  if (!config.usePlaceholders) {
+    for (Index i = 0; i < config.secondaryElems.size(); ++i) {
+      for (Name elem : config.secondaryElems[i]) {
+        if (auto* seg = primary.getElementSegmentOrNull(elem);
+            seg && seg->isActive() && !seg->type.isFunction()) {
+          elemToSecondaryIndex[elem] = i;
+        }
+      }
+    }
   }
 
-  std::unordered_set<Name> configSecondaryFuncs;
-  for (auto& funcs : config.secondaryFuncs) {
-    configSecondaryFuncs.insert(funcs.begin(), funcs.end());
+  std::unordered_set<Name> activeDataSegs;
+  for (auto& seg : primary.dataSegments) {
+    if (!seg->isPassive()) {
+      activeDataSegs.insert(seg->name);
+    }
   }
+  std::unordered_set<Name> activeElemSegs;
+  for (auto& seg : primary.elementSegments) {
+    if (!seg->isPassive()) {
+      activeElemSegs.insert(seg->name);
+    }
+  }
+
+  // Fixpoint: any segment referenced by more than one module (or an active
+  // segment) forces all its referrer functions into the primary module (0),
+  // which may in turn cause other segments referenced by those functions to
+  // become shared with the primary module.
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    std::unordered_map<Name, Index> dataOwner; // 0=primary, >0=sec+1, UINT32_MAX=multi
+    std::unordered_map<Name, Index> elemOwner;
+    auto record = [](std::unordered_map<Name, Index>& map, Name seg, Index mod) {
+      auto [it, inserted] = map.insert({seg, mod});
+      if (!inserted && it->second != mod) {
+        it->second = std::numeric_limits<Index>::max();
+      }
+    };
+    for (Name s : activeDataSegs) {
+      record(dataOwner, s, 0);
+    }
+    for (Name s : activeElemSegs) {
+      if (auto it = elemToSecondaryIndex.find(s);
+          it != elemToSecondaryIndex.end()) {
+        record(elemOwner, s, it->second + 1);
+      } else {
+        record(elemOwner, s, 0);
+      }
+    }
+    for (auto& func : primary.functions) {
+      if (func->imported()) {
+        continue;
+      }
+      Index mod = 0;
+      if (auto it = plannedOwner.find(func->name); it != plannedOwner.end()) {
+        mod = it->second;
+      }
+      const auto& refs = segmentReferrerCollector.map[func.get()];
+      for (Name s : refs.dataSegs) {
+        record(dataOwner, s, mod);
+      }
+      for (Name s : refs.elemSegs) {
+        record(elemOwner, s, mod);
+      }
+    }
+    for (auto& func : primary.functions) {
+      if (func->imported()) {
+        continue;
+      }
+      auto it = plannedOwner.find(func->name);
+      if (it == plannedOwner.end() || it->second == 0) {
+        continue;
+      }
+      const auto& refs = segmentReferrerCollector.map[func.get()];
+      bool forcePrimary = false;
+      for (Name s : refs.dataSegs) {
+        if (dataOwner[s] == std::numeric_limits<Index>::max()) {
+          forcePrimary = true;
+          break;
+        }
+      }
+      if (!forcePrimary) {
+        for (Name s : refs.elemSegs) {
+          if (elemOwner[s] == std::numeric_limits<Index>::max()) {
+            forcePrimary = true;
+            break;
+          }
+        }
+      }
+      if (forcePrimary) {
+        it->second = 0;
+        changed = true;
+      }
+    }
+  }
+
   for (auto& func : primary.functions) {
     if (func->imported()) {
       continue;
     }
-    if (!configSecondaryFuncs.contains(func->name) ||
-        segmentReferrers.contains(func->name)) {
+    auto it = plannedOwner.find(func->name);
+    if (it == plannedOwner.end() || it->second == 0) {
       primaryFuncs.insert(func->name);
     } else {
       assert(func->name != primary.start && "The start function must be kept");
@@ -1354,14 +1441,13 @@ void ModuleSplitter::computeUsedItems() {
   });
 
   // Passive element segments contain expressions (e.g. global.get) in their
-  // data arrays that must be scanned. Since currently functions referring to
-  // segments are forced into the primary module, passive segments always belong
-  // to the primary module.
+  // data arrays that must be scanned into their owning module.
   for (auto& segment : primary.elementSegments) {
-    if (segment->isPassive() &&
-        tracker.getOwner<ElementSegment>(segment->name) == &primary) {
-      for (auto* item : segment->data) {
-        NameCollector(primary, tracker).walk(item);
+    if (segment->isPassive()) {
+      if (Module* owner = tracker.getOwner<ElementSegment>(segment->name)) {
+        for (auto* item : segment->data) {
+          NameCollector(*owner, tracker).walk(item);
+        }
       }
     }
   }
