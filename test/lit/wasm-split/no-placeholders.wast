@@ -9,8 +9,6 @@
 
  ;; PRIMARY:      (table $0 2 funcref)
 
- ;; PRIMARY:      (elem $0 (table $0) (i32.const 0) funcref (item (ref.null nofunc)) (item (ref.null nofunc)))
-
  ;; PRIMARY:      (export "foo" (func $foo))
 
  ;; PRIMARY:      (export "table" (table $0))

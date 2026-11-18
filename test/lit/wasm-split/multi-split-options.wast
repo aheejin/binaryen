@@ -290,8 +290,6 @@
 )
 ;; PRIMARY-OPTIONS:      (table $0 3 funcref)
 
-;; PRIMARY-OPTIONS:      (elem $0 (table $0) (i32.const 0) funcref (item (ref.null nofunc)) (item (ref.null nofunc)) (item (ref.null nofunc)))
-
 ;; PRIMARY-OPTIONS:      (export "%trampoline_B" (func $trampoline_B))
 
 ;; PRIMARY-OPTIONS:      (export "%trampoline_C" (func $trampoline_C))

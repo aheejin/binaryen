@@ -1587,8 +1587,6 @@ void ModuleSplitter::setupTablePatching() {
 
       } else { // !config.usePlaceholders
         if (primary.features.hasReferenceTypes()) {
-          // TODO: This can create dispatch element segments with lots of nulls.
-          // We should optimize them like we do data segments with zeros.
           elem = Builder(primary).makeRefNull(HeapType::nofunc);
           return;
         }
@@ -1695,6 +1693,89 @@ void ModuleSplitter::setupTablePatching() {
     }
     if (currData.size()) {
       finishSegment();
+    }
+  }
+
+  // When not using placeholders on a defined null-initialized dispatch table,
+  // strip redundant `ref.null` entries so all-null segments are removed and
+  // remaining segments can use compact function-index encoding.
+  if (!config.usePlaceholders && primary.features.hasReferenceTypes() &&
+      !tableManager.dispatchBase.global &&
+      !tableManager.dispatchTable->imported() &&
+      !tableManager.dispatchTable->init) {
+    Name dispatchTableName = tableManager.dispatchTable->name;
+    auto addressType = tableManager.dispatchTable->addressType;
+    std::unordered_set<Index> writtenSlots;
+    std::unordered_set<Name> segmentsToRemove;
+    std::vector<std::unique_ptr<ElementSegment>> splitSegments;
+
+    for (auto& seg : primary.elementSegments) {
+      if (seg->isPassive() || seg->table != dispatchTableName ||
+          !seg->offset->is<Const>()) {
+        continue;
+      }
+      Index base = seg->offset->cast<Const>()->value.getInteger();
+      bool hasRedundantNull = false;
+      for (Index i = 0; i < seg->data.size(); ++i) {
+        if (seg->data[i]->is<RefNull>() && !writtenSlots.contains(base + i)) {
+          hasRedundantNull = true;
+          break;
+        }
+      }
+      if (!hasRedundantNull) {
+        for (Index i = 0; i < seg->data.size(); ++i) {
+          writtenSlots.insert(base + i);
+        }
+        continue;
+      }
+
+      segmentsToRemove.insert(seg->name);
+      Index currStart = 0;
+      std::vector<Expression*> currData;
+      bool reusedOrigName = false;
+      auto flushSubSegment = [&]() {
+        if (currData.empty()) {
+          return;
+        }
+        auto* offset =
+          Builder(primary).makeConst(Literal::makeFromInt32(currStart, addressType));
+        auto newSeg = std::make_unique<ElementSegment>(
+          dispatchTableName, offset, seg->type, currData);
+        if (!reusedOrigName) {
+          newSeg->setName(seg->name, seg->hasExplicitName);
+          reusedOrigName = true;
+        }
+        splitSegments.push_back(std::move(newSeg));
+        currData.clear();
+      };
+
+      for (Index i = 0; i < seg->data.size(); ++i) {
+        Index slot = base + i;
+        if (seg->data[i]->is<RefNull>() && !writtenSlots.contains(slot)) {
+          flushSubSegment();
+        } else {
+          if (currData.empty()) {
+            currStart = slot;
+          }
+          writtenSlots.insert(slot);
+          currData.push_back(seg->data[i]);
+        }
+      }
+      flushSubSegment();
+    }
+
+    if (!segmentsToRemove.empty()) {
+      primary.removeElementSegments([&](ElementSegment* seg) {
+        return segmentsToRemove.contains(seg->name);
+      });
+      for (auto& newSeg : splitSegments) {
+        if (!newSeg->name.is()) {
+          Name name = Names::getValidElementSegmentName(
+            primary, Name::fromInt(primary.elementSegments.size()));
+          newSeg->setName(name, false);
+        }
+        primary.addElementSegment(std::move(newSeg));
+      }
     }
   }
 }
