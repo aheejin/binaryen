@@ -51,6 +51,7 @@ struct WasmSplitOptions : ToolOptions {
   bool placeholderMap = false;
   bool stripDebug = false;
   bool tablePrimaryCalls = false;
+  bool tableSecondaryCalls = false;
 
   std::string profileFile;
   std::string profileExport = DEFAULT_PROFILE_EXPORT;

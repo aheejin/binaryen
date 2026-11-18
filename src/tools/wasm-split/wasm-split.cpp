@@ -229,6 +229,7 @@ void setCommonSplitConfigs(ModuleSplitting::Config& config,
   config.passOptions = options.passOptions;
   config.usePlaceholders = options.usePlaceholders;
   config.tablePrimaryCalls = options.tablePrimaryCalls;
+  config.tableSecondaryCalls = options.tableSecondaryCalls;
   if (!options.deferredMapFile.empty()) {
     config.deferredMap = DeferredMap::loadFromFile(options.deferredMapFile);
   }
