@@ -20,6 +20,7 @@
 // identical when finally lowered into concrete wasm code.
 //
 
+#include "ir/find_all.h"
 #include "ir/function-utils.h"
 #include "ir/hashed.h"
 #include "ir/module-utils.h"
@@ -59,14 +60,31 @@ struct DuplicateFunctionElimination : public Pass {
       // Hash all the functions
       auto hashes = FunctionHasher::createMap(module);
       FunctionHasher(&hashes).run(getPassRunner(), module);
-      // Find hash-equal groups. When a split manifest is provided, only merge
-      // duplicate functions within the same output module so we never introduce
-      // cross-module calls that violate deferred module loading order.
+      // Find hash-equal groups. When a split manifest is provided without a
+      // deferred map, group by `(hash, owner)` so only intra-module duplicates
+      // merge. When a deferred map is also provided, group by `hash` and sort
+      // secondary functions in topological dominance order so duplicates in
+      // dominated secondary modules merge into dominating secondary modules
+      // without adding exports to the primary module.
+      bool hasDeferredMap =
+        splitManifest && splitManifest->deferredMap != nullptr;
+      std::unordered_set<Name> pinnedStartFuncs;
+      if (hasDeferredMap && module->start.is()) {
+        if (auto* sf = module->getFunctionOrNull(module->start);
+            sf && !sf->imported() && sf->body) {
+          for (auto* call : FindAll<Call>(sf->body).list) {
+            if (splitManifest->isSecondaryFunc(call->target)) {
+              pinnedStartFuncs.insert(call->target);
+            }
+          }
+        }
+      }
       std::map<std::pair<uint32_t, Name>, std::vector<Function*>> hashGroups;
       ModuleUtils::iterDefinedFunctions(*module, [&](Function* func) {
         Name owner =
           splitManifest ? splitManifest->getFuncOwner(func->name) : Name();
-        hashGroups[{hashes[func], owner}].push_back(func);
+        Name groupKey = hasDeferredMap ? Name() : owner;
+        hashGroups[{hashes[func], groupKey}].push_back(func);
       });
       // Find actually equal functions and prepare to replace them
       std::map<Name, Name> replacements;
@@ -76,6 +94,29 @@ struct DuplicateFunctionElimination : public Pass {
         if (size == 1) {
           continue;
         }
+        if (hasDeferredMap) {
+          std::stable_sort(
+            group.begin(), group.end(), [&](Function* a, Function* b) {
+              Name oa = splitManifest->getFuncOwner(a->name);
+              Name ob = splitManifest->getFuncOwner(b->name);
+              if (oa == ob) {
+                return false;
+              }
+              if (!oa.is() != !ob.is()) {
+                return !oa.is();
+              }
+              uint32_t ca = splitManifest->getModuleLoadCount(oa);
+              uint32_t cb = splitManifest->getModuleLoadCount(ob);
+              if ((ca > 0) != (cb > 0)) {
+                return ca > 0;
+              }
+              if (ca != cb) {
+                return ca > cb;
+              }
+              return DeferredMap::normalizeModuleName(oa) <
+                     DeferredMap::normalizeModuleName(ob);
+            });
+        }
         // The groups should be fairly small, and even if a group is large we
         // should have almost all of them identical, so we should not hit actual
         // O(N^2) here unless the hash is quite poor.
@@ -84,10 +125,22 @@ struct DuplicateFunctionElimination : public Pass {
           if (duplicates.contains(first->name)) {
             continue;
           }
+          Name firstOwner =
+            splitManifest ? splitManifest->getFuncOwner(first->name) : Name();
           for (Index j = i + 1; j < size; j++) {
             auto* second = group[j];
             if (duplicates.contains(second->name)) {
               continue;
+            }
+            if (hasDeferredMap) {
+              Name secondOwner = splitManifest->getFuncOwner(second->name);
+              if (firstOwner.is() != secondOwner.is() ||
+                  !splitManifest->dominates(firstOwner, secondOwner) ||
+                  (firstOwner != secondOwner &&
+                   (pinnedStartFuncs.contains(first->name) ||
+                    pinnedStartFuncs.contains(second->name)))) {
+                continue;
+              }
             }
             if (FunctionUtils::equal(first, second, options)) {
               // Great, we can replace the second with the first!

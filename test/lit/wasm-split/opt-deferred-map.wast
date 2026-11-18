@@ -16,11 +16,11 @@
  ;; CHECK:      (type $box (struct (field i32)))
  (type $box (struct (field i32)))
 
- ;; CHECK:      (type $1 (func (result (ref $box))))
+ ;; CHECK:      (type $1 (func (result i32)))
 
- ;; CHECK:      (type $2 (func (param i32) (result i32)))
+ ;; CHECK:      (type $2 (func (result (ref $box))))
 
- ;; CHECK:      (type $3 (func (result i32)))
+ ;; CHECK:      (type $3 (func (param i32) (result i32)))
 
  ;; CHECK:      (global $g_m1 (ref $box) (struct.new $box
  ;; CHECK-NEXT:  (i32.const 42)
@@ -30,17 +30,17 @@
  ;; Primary export keeping functions alive
  ;; CHECK:      (export "keep" (func $keep))
 
- ;; CHECK:      (export "caller_m2" (func $caller_m2))
+ ;; CHECK:      (export "caller_m2" (func $get_box_m1))
 
  ;; CHECK:      (export "caller_m3" (func $caller_m3))
 
  ;; CHECK:      (export "dup_m0" (func $dup_m0))
 
- ;; CHECK:      (export "dup_m2" (func $dup_m2))
+ ;; CHECK:      (export "dup_m2" (func $dup_m0))
 
  ;; CHECK:      (export "dup_m4" (func $dup_m4))
 
- ;; CHECK:      (func $keep (type $3) (result i32)
+ ;; CHECK:      (func $keep (type $1) (result i32)
  ;; CHECK-NEXT:  (i32.add
  ;; CHECK-NEXT:   (block (result i32)
  ;; CHECK-NEXT:    (drop
@@ -68,7 +68,7 @@
 
  ;; In m1: small function that CAN be inlined into m2 (dominated by m1),
  ;; but NOT into primary or m3 (not dominated by m1).
- ;; CHECK:      (func $inline_m1 (type $3) (result i32)
+ ;; CHECK:      (func $inline_m1 (type $1) (result i32)
  ;; CHECK-NEXT:  (i32.const 100)
  ;; CHECK-NEXT: )
  (func $inline_m1 (result i32)
@@ -76,7 +76,7 @@
  )
 
  ;; In m1: returns $g_m1 so GUFA knows the result is $g_m1.
- ;; CHECK:      (func $get_box_m1 (type $1) (result (ref $box))
+ ;; CHECK:      (func $get_box_m1 (type $2) (result (ref $box))
  ;; CHECK-NEXT:  (global.get $g_m1)
  ;; CHECK-NEXT: )
  (func $get_box_m1 (result (ref $box))
@@ -84,16 +84,13 @@
  )
 
  ;; In m2 (dominated by m1): CAN inline $inline_m1 and CAN materialize $g_m1!
- ;; CHECK:      (func $caller_m2 (type $1) (result (ref $box))
- ;; CHECK-NEXT:  (global.get $g_m1)
- ;; CHECK-NEXT: )
  (func $caller_m2 (export "caller_m2") (result (ref $box))
   (drop (call $inline_m1))
   (call $get_box_m1)
  )
 
  ;; In m3 (NOT dominated by m1): CANNOT inline $inline_m1 or materialize $g_m1!
- ;; CHECK:      (func $caller_m3 (type $1) (result (ref $box))
+ ;; CHECK:      (func $caller_m3 (type $2) (result (ref $box))
  ;; CHECK-NEXT:  (drop
  ;; CHECK-NEXT:   (block (result i32)
  ;; CHECK-NEXT:    (drop
@@ -119,7 +116,7 @@
 
  ;; Duplicate functions across m0, m2, m4:
  ;; m0 dominates m2, so $dup_m2 merges into $dup_m0, while $dup_m4 stays separate!
- ;; CHECK:      (func $dup_m0 (type $2) (param $x i32) (result i32)
+ ;; CHECK:      (func $dup_m0 (type $3) (param $x i32) (result i32)
  ;; CHECK-NEXT:  (i32.mul
  ;; CHECK-NEXT:   (local.get $x)
  ;; CHECK-NEXT:   (i32.const 7)
@@ -128,16 +125,10 @@
  (func $dup_m0 (export "dup_m0") (param $x i32) (result i32)
   (i32.mul (local.get $x) (i32.const 7))
  )
- ;; CHECK:      (func $dup_m2 (type $2) (param $x i32) (result i32)
- ;; CHECK-NEXT:  (i32.mul
- ;; CHECK-NEXT:   (local.get $x)
- ;; CHECK-NEXT:   (i32.const 7)
- ;; CHECK-NEXT:  )
- ;; CHECK-NEXT: )
  (func $dup_m2 (export "dup_m2") (param $x i32) (result i32)
   (i32.mul (local.get $x) (i32.const 7))
  )
- ;; CHECK:      (func $dup_m4 (type $2) (param $x i32) (result i32)
+ ;; CHECK:      (func $dup_m4 (type $3) (param $x i32) (result i32)
  ;; CHECK-NEXT:  (i32.mul
  ;; CHECK-NEXT:   (local.get $x)
  ;; CHECK-NEXT:   (i32.const 7)
