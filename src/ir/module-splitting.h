@@ -44,6 +44,9 @@
 #ifndef wasm_ir_module_splitting_h
 #define wasm_ir_module_splitting_h
 
+#include <memory>
+
+#include "ir/deferred-map.h"
 #include "pass.h"
 #include "wasm.h"
 
@@ -84,6 +87,10 @@ struct Config {
   // Whether secondary modules should call primary functions indirectly via the
   // shared dispatch table instead of importing each primary function by name.
   bool tablePrimaryCalls = false;
+  // Optional deferred loading map describing dominance relationships among
+  // secondary modules so shared items can be placed in dominating secondary
+  // modules instead of the primary module.
+  std::shared_ptr<const DeferredMap> deferredMap;
 };
 
 struct Results {

@@ -317,13 +317,17 @@ TableSlotManager::Slot TableSlotManager::getSlot(Name func, HeapType type) {
 
 // Module items ownership tracking
 
+struct ModuleSplitter;
+
 // A tracker that, given a module element, tracks which module is its owner,
 // i.e., where the element should be placed, and the list of secondary modules
 // using this element.
 struct OwnershipTracker {
+  ModuleSplitter& splitter;
   Module& primary;
 
-  OwnershipTracker(Module& primary) : primary(primary) {}
+  OwnershipTracker(ModuleSplitter& splitter, Module& primary)
+    : splitter(splitter), primary(primary) {}
 
   struct ItemInfo {
     SmallVector<Module*, 2> usingSecondaries;
@@ -376,22 +380,20 @@ struct OwnershipTracker {
     }
   }
 
+  Module* getOwnerImpl(const ItemInfo& info);
+
   // Figure out which module is the 'owner' of this item. If it is used by a
-  // single secondary module, that secondary module is the owner. If it is used
-  // by the primary module or multiple secondary modules, the primary module is
-  // the owner.
+  // single secondary module, that secondary module is the owner. If a deferred
+  // loading map is available and a secondary module dominates all using
+  // secondary modules, that dominator is the owner. Otherwise, the primary
+  // module is the owner.
   template<typename T> Module* getOwner(Name name) {
     auto& map = getMap<T>();
     auto it = map.find(name);
     if (it == map.end()) {
       return nullptr;
     }
-    const auto& info = it->second;
-    if (info.usedByPrimary || info.usingSecondaries.size() > 1) {
-      return &primary;
-    }
-    assert(info.usingSecondaries.size() == 1);
-    return info.usingSecondaries[0];
+    return getOwnerImpl(it->second);
   }
 
   template<typename T>
@@ -431,7 +433,10 @@ struct OwnershipTracker {
 
 struct ModuleSplitter {
   const Config& config;
+  std::optional<DeferredMap::DominatorIndex> domIndex;
   std::vector<std::unique_ptr<Module>> secondaries;
+  std::unordered_map<Module*, Index> secondaryToIndex;
+  std::vector<std::set<Name>> plannedSecondaryFuncs;
 
   Module& primary;
 
@@ -444,37 +449,57 @@ struct ModuleSplitter {
 
   Names::MinifiedNameGenerator minified;
 
-  // Map from internal function names to (one of) their corresponding export
-  // names.
-  std::unordered_map<Name, Name> exportedPrimaryFuncs;
+  // Global set of export names used across primary and secondary modules so
+  // exports into a flat shared `importNamespace` never collide.
+  std::unordered_set<Name> allUsedExportNames;
 
-  // Map from <Kind, InternalName> to their corresponding export names for
+  // Per-module map from internal function names to their export names.
+  std::unordered_map<Module*, std::unordered_map<Name, Name>> exportedFuncs;
+
+  // Per-module map from <Kind, InternalName> to their export names for
   // non-function items.
-  std::unordered_map<std::pair<ExternalKind, Name>, Name> exportedPrimaryItems;
+  std::unordered_map<Module*,
+                     std::unordered_map<std::pair<ExternalKind, Name>, Name>>
+    exportedItems;
+
+  struct PendingSecondaryExport {
+    Module* defModule;
+    Export* ex;
+    std::vector<Importable*> imports;
+  };
+  std::vector<PendingSecondaryExport> pendingSecondaryExports;
+  std::unordered_map<Name, size_t> tempNameToPendingIdx;
 
   // For each table, map placeholder indices to the names of the functions they
   // replace.
   std::unordered_map<Name, std::map<size_t, Name>> placeholderMap;
 
-  // Map from original secondary function name to its trampoline
-  std::unordered_map<Name, Name> trampolineMap;
+  // Map from <owner module, original secondary function name> to its trampoline
+  std::unordered_map<std::pair<Module*, Name>, Name> trampolineMap;
 
   void shareDispatchTable(Module* secondary);
 
   // Initialization helpers
   static std::unique_ptr<Module> initSecondary(const Module& primary);
-  static std::unordered_map<Name, Name>
-  initExportedPrimaryFuncs(const Module& primary);
-  static std::unordered_map<std::pair<ExternalKind, Name>, Name>
-  initExportedPrimaryItems(const Module& primary);
+  void initPrimaryExports();
 
-  // Other helpers
-  void exportImportFunction(Name func, const std::set<Module*>& modules);
-  void makeImportExport(Importable& primaryItem,
-                        Importable& secondaryItem,
+  // Dominance helpers
+  bool moduleDominates(Module* dom, Module* user) const;
+  template<typename Range> Module* findDominatorModule(const Range& mods);
+
+  // Export/import helpers
+  Name allocateExportName(const std::string& genericName);
+  void exportImportFunction(Module& defModule,
+                            Name func,
+                            const std::set<Module*>& modules);
+  void makeImportExport(Module& defModule,
+                        Importable& defItem,
+                        Importable& importItem,
                         const std::string& genericExportName,
                         ExternalKind kind);
-  Name getTrampoline(Name funcName);
+  Name getTrampoline(Module& ownerMod, Name funcName);
+  void finalizeSecondaryExportNames();
+  void fixupImportedFuncExactness(Module& mod);
 
   OwnershipTracker tracker;
 
@@ -493,9 +518,11 @@ struct ModuleSplitter {
 
   ModuleSplitter(Module& primary, const Config& config)
     : config(config), primary(primary), tableManager(primary, secondaries),
-      exportedPrimaryFuncs(initExportedPrimaryFuncs(primary)),
-      exportedPrimaryItems(initExportedPrimaryItems(primary)),
-      tracker(primary) {
+      tracker(*this, primary) {
+    if (config.deferredMap) {
+      domIndex.emplace(*config.deferredMap, config.secondaryNames);
+    }
+    initPrimaryExports();
     classifyFunctions();
     moveSecondaryFunctions();
     splitStartFunction();
@@ -505,8 +532,71 @@ struct ModuleSplitter {
     indirectCallsToSecondaryFunctions();
     exportImportCalledPrimaryFunctions();
     setupTablePatching();
+    finalizeSecondaryExportNames();
+    fixupImportedFuncExactness(primary);
+    for (auto& sec : secondaries) {
+      fixupImportedFuncExactness(*sec);
+    }
   }
 };
+
+Module* OwnershipTracker::getOwnerImpl(const ItemInfo& info) {
+  if (info.usedByPrimary) {
+    return &primary;
+  }
+  if (info.usingSecondaries.size() == 1) {
+    return info.usingSecondaries[0];
+  }
+  return splitter.findDominatorModule(info.usingSecondaries);
+}
+
+bool ModuleSplitter::moduleDominates(Module* dom, Module* user) const {
+  if (dom == &primary) {
+    return true;
+  }
+  if (user == &primary) {
+    return false;
+  }
+  if (dom == user) {
+    return true;
+  }
+  if (!config.deferredMap) {
+    return false;
+  }
+  return config.deferredMap->dominates(
+    config.secondaryNames.at(secondaryToIndex.at(dom)),
+    config.secondaryNames.at(secondaryToIndex.at(user)));
+}
+
+template<typename Range>
+Module* ModuleSplitter::findDominatorModule(const Range& mods) {
+  SmallVector<Module*, 4> secs;
+  for (Module* m : mods) {
+    if (m == &primary) {
+      return &primary;
+    }
+    if (std::find(secs.begin(), secs.end(), m) == secs.end()) {
+      secs.push_back(m);
+    }
+  }
+  if (secs.empty()) {
+    return nullptr;
+  }
+  if (secs.size() == 1) {
+    return secs[0];
+  }
+  if (domIndex) {
+    SmallVector<Name, 4> names;
+    names.reserve(secs.size());
+    for (Module* m : secs) {
+      names.push_back(config.secondaryNames.at(secondaryToIndex.at(m)));
+    }
+    if (auto cand = domIndex->findSecondaryDominator(names)) {
+      return secondaries.at(cand->id).get();
+    }
+  }
+  return &primary;
+}
 
 std::unique_ptr<Module> ModuleSplitter::initSecondary(const Module& primary) {
   // Create the secondary module and copy trivial properties.
@@ -603,30 +693,71 @@ void ModuleSplitter::classifyFunctions() {
     }
   }
 
-  // Fixpoint: any segment referenced by more than one module (or an active
-  // segment) forces all its referrer functions into the primary module (0),
-  // which may in turn cause other segments referenced by those functions to
-  // become shared with the primary module.
+  // Collect secondary functions directly called from `primary.start` so we
+  // never move a secondary start function to a different secondary module.
+  std::unordered_set<Name> startCallees;
+  if (primary.start.is()) {
+    if (Function* sf = primary.getFunctionOrNull(primary.start);
+        sf && !sf->imported() && sf->body) {
+      for (auto* c : FindAll<Call>(sf->body).list) {
+        if (!c->isReturn && c->operands.empty() && c->type == Type::none) {
+          startCallees.insert(c->target);
+        }
+      }
+    }
+  }
+
+  // Fixpoint: any segment referenced by more than one module forces all its
+  // referrer functions into their common secondary dominator (if `domIndex` is
+  // available and none of the referrers are in primary/active), or into the
+  // primary module (0) otherwise.
+  auto resolveSegOwner = [&](const auto& mods) -> Index {
+    for (Index m : mods) {
+      if (m == 0) {
+        return 0;
+      }
+    }
+    if (mods.empty()) {
+      return 0;
+    }
+    if (mods.size() == 1) {
+      return mods[0];
+    }
+    if (domIndex) {
+      SmallVector<Name, 4> names;
+      names.reserve(mods.size());
+      for (Index m : mods) {
+        names.push_back(config.secondaryNames.at(m - 1));
+      }
+      if (auto cand = domIndex->findSecondaryDominator(names)) {
+        return cand->id + 1;
+      }
+    }
+    return 0;
+  };
+
   bool changed = true;
   while (changed) {
     changed = false;
-    std::unordered_map<Name, Index> dataOwner; // 0=primary, >0=sec+1, UINT32_MAX=multi
-    std::unordered_map<Name, Index> elemOwner;
-    auto record = [](std::unordered_map<Name, Index>& map, Name seg, Index mod) {
-      auto [it, inserted] = map.insert({seg, mod});
-      if (!inserted && it->second != mod) {
-        it->second = std::numeric_limits<Index>::max();
+    std::unordered_map<Name, SmallVector<Index, 2>> dataUsers;
+    std::unordered_map<Name, SmallVector<Index, 2>> elemUsers;
+    auto record = [](std::unordered_map<Name, SmallVector<Index, 2>>& map,
+                     Name seg,
+                     Index mod) {
+      auto& vec = map[seg];
+      if (std::find(vec.begin(), vec.end(), mod) == vec.end()) {
+        vec.push_back(mod);
       }
     };
     for (Name s : activeDataSegs) {
-      record(dataOwner, s, 0);
+      record(dataUsers, s, 0);
     }
     for (Name s : activeElemSegs) {
       if (auto it = elemToSecondaryIndex.find(s);
           it != elemToSecondaryIndex.end()) {
-        record(elemOwner, s, it->second + 1);
+        record(elemUsers, s, it->second + 1);
       } else {
-        record(elemOwner, s, 0);
+        record(elemUsers, s, 0);
       }
     }
     for (auto& func : primary.functions) {
@@ -639,12 +770,22 @@ void ModuleSplitter::classifyFunctions() {
       }
       const auto& refs = segmentReferrerCollector.map[func.get()];
       for (Name s : refs.dataSegs) {
-        record(dataOwner, s, mod);
+        record(dataUsers, s, mod);
       }
       for (Name s : refs.elemSegs) {
-        record(elemOwner, s, mod);
+        record(elemUsers, s, mod);
       }
     }
+
+    std::unordered_map<Name, Index> dataOwner;
+    for (auto& [seg, users] : dataUsers) {
+      dataOwner[seg] = resolveSegOwner(users);
+    }
+    std::unordered_map<Name, Index> elemOwner;
+    for (auto& [seg, users] : elemUsers) {
+      elemOwner[seg] = resolveSegOwner(users);
+    }
+
     for (auto& func : primary.functions) {
       if (func->imported()) {
         continue;
@@ -654,28 +795,34 @@ void ModuleSplitter::classifyFunctions() {
         continue;
       }
       const auto& refs = segmentReferrerCollector.map[func.get()];
-      bool forcePrimary = false;
+      if (refs.dataSegs.empty() && refs.elemSegs.empty()) {
+        continue;
+      }
+      SmallVector<Index, 4> reqMods;
+      reqMods.push_back(it->second);
+      auto addReq = [&](Index m) {
+        if (std::find(reqMods.begin(), reqMods.end(), m) == reqMods.end()) {
+          reqMods.push_back(m);
+        }
+      };
       for (Name s : refs.dataSegs) {
-        if (dataOwner[s] == std::numeric_limits<Index>::max()) {
-          forcePrimary = true;
-          break;
-        }
+        addReq(dataOwner[s]);
       }
-      if (!forcePrimary) {
-        for (Name s : refs.elemSegs) {
-          if (elemOwner[s] == std::numeric_limits<Index>::max()) {
-            forcePrimary = true;
-            break;
-          }
-        }
+      for (Name s : refs.elemSegs) {
+        addReq(elemOwner[s]);
       }
-      if (forcePrimary) {
-        it->second = 0;
+      Index newOwner = resolveSegOwner(reqMods);
+      if (newOwner != it->second && startCallees.contains(func->name)) {
+        newOwner = 0;
+      }
+      if (newOwner != it->second) {
+        it->second = newOwner;
         changed = true;
       }
     }
   }
 
+  plannedSecondaryFuncs.assign(config.secondaryFuncs.size(), {});
   for (auto& func : primary.functions) {
     if (func->imported()) {
       continue;
@@ -686,104 +833,155 @@ void ModuleSplitter::classifyFunctions() {
     } else {
       assert(func->name != primary.start && "The start function must be kept");
       allSecondaryFuncs.insert(func->name);
+      plannedSecondaryFuncs.at(it->second - 1).insert(func->name);
     }
   }
 }
 
-std::unordered_map<Name, Name>
-ModuleSplitter::initExportedPrimaryFuncs(const Module& primary) {
-  std::unordered_map<Name, Name> functionExportNames;
+void ModuleSplitter::initPrimaryExports() {
   for (auto& ex : primary.exports) {
+    allUsedExportNames.insert(ex->name);
     if (ex->kind == ExternalKind::Function) {
-      functionExportNames[*ex->getInternalName()] = ex->name;
+      exportedFuncs[&primary][*ex->getInternalName()] = ex->name;
+    } else if (auto* name = ex->getInternalName()) {
+      exportedItems[&primary][std::make_pair(ex->kind, *name)] = ex->name;
     }
   }
-  return functionExportNames;
 }
 
-std::unordered_map<std::pair<ExternalKind, Name>, Name>
-ModuleSplitter::initExportedPrimaryItems(const Module& primary) {
-  std::unordered_map<std::pair<ExternalKind, Name>, Name> exports;
-  for (auto& ex : primary.exports) {
-    if (ex->kind != ExternalKind::Function) {
-      if (auto* name = ex->getInternalName()) {
-        exports[std::make_pair(ex->kind, *name)] = ex->name;
+Name ModuleSplitter::allocateExportName(const std::string& genericName) {
+  Name exportName;
+  if (config.minimizeNewExportNames) {
+    do {
+      exportName = config.newExportPrefix + minified.getName();
+    } while (allUsedExportNames.contains(exportName));
+  } else {
+    exportName = Names::getValidName(
+      config.newExportPrefix + genericName,
+      [&](Name test) { return !allUsedExportNames.contains(test); },
+      allUsedExportNames.size());
+  }
+  allUsedExportNames.insert(exportName);
+  return exportName;
+}
+
+void ModuleSplitter::makeImportExport(Module& defModule,
+                                      Importable& defItem,
+                                      Importable& importItem,
+                                      const std::string& genericExportName,
+                                      ExternalKind kind) {
+  importItem.name = defItem.name;
+  importItem.hasExplicitName = defItem.hasExplicitName;
+  importItem.module = config.importNamespace;
+  auto& modExports = exportedItems[&defModule];
+  auto exportIt = modExports.find({kind, defItem.name});
+  if (exportIt != modExports.end()) {
+    importItem.base = exportIt->second;
+    if (auto pit = tempNameToPendingIdx.find(exportIt->second);
+        pit != tempNameToPendingIdx.end()) {
+      pendingSecondaryExports[pit->second].imports.push_back(&importItem);
+    }
+  } else if (config.minimizeNewExportNames && &defModule != &primary) {
+    size_t idx = pendingSecondaryExports.size();
+    Name tempName = std::string("__sec_exp_") + std::to_string(idx);
+    auto* ex = defModule.addExport(
+      std::make_unique<Export>(tempName, kind, defItem.name));
+    importItem.base = tempName;
+    modExports[{kind, defItem.name}] = tempName;
+    tempNameToPendingIdx[tempName] = idx;
+    pendingSecondaryExports.push_back({&defModule, ex, {&importItem}});
+  } else {
+    Name exportName = allocateExportName(genericExportName);
+    defModule.addExport(
+      std::make_unique<Export>(exportName, kind, defItem.name));
+    importItem.base = exportName;
+    modExports[{kind, defItem.name}] = exportName;
+  }
+}
+
+void ModuleSplitter::exportImportFunction(Module& defModule,
+                                          Name funcName,
+                                          const std::set<Module*>& modules) {
+  bool anyUser = false;
+  for (auto* m : modules) {
+    if (m != &defModule) {
+      anyUser = true;
+      break;
+    }
+  }
+  if (!anyUser) {
+    return;
+  }
+
+  Name exportName;
+  auto& modExports = exportedFuncs[&defModule];
+  auto exportIt = modExports.find(funcName);
+  if (exportIt != modExports.end()) {
+    exportName = exportIt->second;
+  } else if (config.minimizeNewExportNames && &defModule != &primary) {
+    size_t idx = pendingSecondaryExports.size();
+    exportName = std::string("__sec_exp_") + std::to_string(idx);
+    auto* ex = defModule.addExport(
+      Builder::makeExport(exportName, funcName, ExternalKind::Function));
+    modExports[funcName] = exportName;
+    tempNameToPendingIdx[exportName] = idx;
+    pendingSecondaryExports.push_back({&defModule, ex, {}});
+  } else {
+    exportName = allocateExportName(funcName.toString());
+    defModule.addExport(
+      Builder::makeExport(exportName, funcName, ExternalKind::Function));
+    modExports[funcName] = exportName;
+  }
+
+  auto pit = tempNameToPendingIdx.find(exportName);
+  auto* defFunc = defModule.getFunction(funcName);
+  for (auto* userMod : modules) {
+    if (userMod == &defModule) {
+      continue;
+    }
+    if (userMod->getFunctionOrNull(funcName) == nullptr) {
+      auto func = Builder::makeFunction(funcName, defFunc->type, {});
+      func->hasExplicitName = defFunc->hasExplicitName;
+      func->module = config.importNamespace;
+      func->base = exportName;
+      func->type = func->type.withInexactIfNoCustomDescs(userMod->features);
+      auto* added = userMod->addFunction(std::move(func));
+      if (pit != tempNameToPendingIdx.end()) {
+        pendingSecondaryExports[pit->second].imports.push_back(added);
       }
     }
   }
-  return exports;
 }
 
-void ModuleSplitter::makeImportExport(Importable& primaryItem,
-                                      Importable& secondaryItem,
-                                      const std::string& genericExportName,
-                                      ExternalKind kind) {
-  secondaryItem.name = primaryItem.name;
-  secondaryItem.hasExplicitName = primaryItem.hasExplicitName;
-  secondaryItem.module = config.importNamespace;
-  auto exportIt = exportedPrimaryItems.find({kind, primaryItem.name});
-  if (exportIt != exportedPrimaryItems.end()) {
-    secondaryItem.base = exportIt->second;
-  } else {
-    std::string baseName =
-      config.newExportPrefix +
-      (config.minimizeNewExportNames ? minified.getName() : genericExportName);
-    Name exportName = Names::getValidExportName(primary, baseName);
-    primary.addExport(
-      std::make_unique<Export>(exportName, kind, primaryItem.name));
-    secondaryItem.base = exportName;
-    exportedPrimaryItems[{kind, primaryItem.name}] = exportName;
+void ModuleSplitter::finalizeSecondaryExportNames() {
+  if (pendingSecondaryExports.empty()) {
+    return;
   }
-}
-
-void ModuleSplitter::exportImportFunction(Name funcName,
-                                          const std::set<Module*>& modules) {
-  Name exportName;
-  // If the function is already exported, use the existing export name.
-  // Otherwise, create a new export for it.
-  auto exportIt = exportedPrimaryFuncs.find(funcName);
-  if (exportIt != exportedPrimaryFuncs.end()) {
-    exportName = exportIt->second;
-  } else {
-    if (config.minimizeNewExportNames) {
-      do {
-        exportName = config.newExportPrefix + minified.getName();
-      } while (primary.getExportOrNull(exportName) != nullptr);
-    } else {
-      exportName = Names::getValidExportName(
-        primary, config.newExportPrefix + funcName.toString());
+  std::unordered_set<Module*> dirtyModules;
+  for (auto& pending : pendingSecondaryExports) {
+    Name realName = allocateExportName("");
+    pending.ex->name = realName;
+    dirtyModules.insert(pending.defModule);
+    for (auto* imp : pending.imports) {
+      imp->base = realName;
     }
-    primary.addExport(
-      Builder::makeExport(exportName, funcName, ExternalKind::Function));
-    exportedPrimaryFuncs[funcName] = exportName;
   }
-  // Import the function if it is not already imported into the secondary
-  // module.
-  for (auto* secondary : modules) {
-    if (secondary->getFunctionOrNull(funcName) == nullptr) {
-      auto primaryFunc = primary.getFunction(funcName);
-      auto func = Builder::makeFunction(funcName, primaryFunc->type, {});
-      func->hasExplicitName = primaryFunc->hasExplicitName;
-      func->module = config.importNamespace;
-      func->base = exportName;
-      func->type = func->type.withInexactIfNoCustomDescs(secondary->features);
-      secondary->addFunction(std::move(func));
-    }
+  for (Module* m : dirtyModules) {
+    m->updateMaps();
   }
 }
 
 void ModuleSplitter::moveSecondaryFunctions() {
-  // Move the specified functions from the primary to the secondary modules.
-  for (auto& funcNames : config.secondaryFuncs) {
+  // Move the classified functions from the primary to the secondary modules.
+  for (Index i = 0; i < config.secondaryFuncs.size(); ++i) {
     auto secondary = initSecondary(primary);
-    for (auto funcName : funcNames) {
-      if (allSecondaryFuncs.contains(funcName)) {
-        auto* func = primary.getFunction(funcName);
-        ModuleUtils::copyFunction(func, *secondary);
-        primary.removeFunction(funcName);
-        funcToSecondaryIndex[funcName] = secondaries.size();
-      }
+    for (auto funcName : plannedSecondaryFuncs[i]) {
+      auto* func = primary.getFunction(funcName);
+      ModuleUtils::copyFunction(func, *secondary);
+      primary.removeFunction(funcName);
+      funcToSecondaryIndex[funcName] = secondaries.size();
     }
+    secondaryToIndex[secondary.get()] = secondaries.size();
     secondaries.push_back(std::move(secondary));
   }
 }
@@ -854,7 +1052,7 @@ void ModuleSplitter::splitStartFunction() {
   if (startFunc->body->is<Nop>()) {
     Name oldStart = primary.start;
     primary.start = Name();
-    bool referenced = exportedPrimaryFuncs.contains(oldStart);
+    bool referenced = exportedFuncs[&primary].contains(oldStart);
     auto checkModule = [&](Module& m) {
       for (auto& f : m.functions) {
         if (f->imported() || f->name == oldStart) {
@@ -932,17 +1130,17 @@ void ModuleSplitter::splitStartFunction() {
   }
 }
 
-Name ModuleSplitter::getTrampoline(Name funcName) {
-  auto [it, inserted] = trampolineMap.insert({funcName, Name()});
+Name ModuleSplitter::getTrampoline(Module& ownerMod, Name funcName) {
+  auto [it, inserted] = trampolineMap.insert({{&ownerMod, funcName}, Name()});
   if (!inserted) {
     return it->second;
   }
 
-  Builder builder(primary);
+  Builder builder(ownerMod);
   Module& secondary = *secondaries.at(funcToSecondaryIndex.at(funcName));
   auto* oldFunc = secondary.getFunction(funcName);
   auto trampoline = Names::getValidFunctionName(
-    primary, std::string("trampoline_") + funcName.toString());
+    ownerMod, std::string("trampoline_") + funcName.toString());
   it->second = trampoline;
 
   // Generate the call and the function. We generate a direct call here, but
@@ -956,8 +1154,10 @@ Name ModuleSplitter::getTrampoline(Name funcName) {
 
   auto func = builder.makeFunction(trampoline, oldFunc->type, {}, call);
   func->hasExplicitName = oldFunc->hasExplicitName;
-  primary.addFunction(std::move(func));
-  primaryFuncs.insert(trampoline);
+  ownerMod.addFunction(std::move(func));
+  if (&ownerMod == &primary) {
+    primaryFuncs.insert(trampoline);
+  }
   return trampoline;
 }
 
@@ -973,7 +1173,8 @@ void ModuleSplitter::shareDispatchTable(Module* secondary) {
     secondaryTable =
       ModuleUtils::copyTable(tableManager.dispatchTable, *secondary);
     secondaryTable->init = nullptr;
-    makeImportExport(*tableManager.dispatchTable,
+    makeImportExport(primary,
+                     *tableManager.dispatchTable,
                      *secondaryTable,
                      "table",
                      ExternalKind::Table);
@@ -986,7 +1187,7 @@ void ModuleSplitter::shareDispatchTable(Module* secondary) {
       secondaryGlobal = ModuleUtils::copyGlobal(primaryGlobal, *secondary);
       secondaryGlobal->init = nullptr;
       makeImportExport(
-        *primaryGlobal, *secondaryGlobal, "global", ExternalKind::Global);
+        primary, *primaryGlobal, *secondaryGlobal, "global", ExternalKind::Global);
     }
   }
 }
@@ -1003,7 +1204,7 @@ void ModuleSplitter::thunkExportedSecondaryFunctions() {
         !allSecondaryFuncs.contains(*ex->getInternalName())) {
       continue;
     }
-    Name trampoline = getTrampoline(*ex->getInternalName());
+    Name trampoline = getTrampoline(primary, *ex->getInternalName());
     ex->setInternalName(trampoline);
   }
 }
@@ -1302,6 +1503,26 @@ void ModuleSplitter::computeUsedItems() {
       if (distinctNonNull.size() <= 1) {
         return;
       }
+      // If all entries are secondary and one of those secondaries is dominated
+      // by all the others, keep the segment contiguous for that leaf secondary
+      // rather than splitting it into multiple sub-segments.
+      if (config.deferredMap &&
+          std::find(distinctNonNull.begin(), distinctNonNull.end(), Index(0)) ==
+            distinctNonNull.end()) {
+        for (Index cand : distinctNonNull) {
+          Module* candMod = secondaries[cand - 1].get();
+          bool allDom = true;
+          for (Index other : distinctNonNull) {
+            if (!moduleDominates(secondaries[other - 1].get(), candMod)) {
+              allDom = false;
+              break;
+            }
+          }
+          if (allDom) {
+            return;
+          }
+        }
+      }
 
       segsToRemove.insert(seg->name);
       Index runStart = 0;
@@ -1385,11 +1606,9 @@ void ModuleSplitter::computeUsedItems() {
         owner = canMove ? secondaries[it->second].get() : &primary;
       } else if (segment->type.isFunction() && owner == &primary) {
         // If placeholders are NOT used, and if all functions in an element
-        // segment belong to a single secondary module, we can move the segment
-        // to that secondary module, because those functions aren't available
-        // until the secondary module is loaded anyway.
-        bool foundSecondary = false;
-        Index secondaryIndex = 0;
+        // segment belong to a single secondary module (or have a leaf
+        // secondary module dominated by all others), move the segment there.
+        SmallVector<Index, 2> secIndices;
         bool keepInPrimary = false;
         for (auto* item : segment->data) {
           if (item->is<GlobalGet>()) {
@@ -1406,19 +1625,31 @@ void ModuleSplitter::computeUsedItems() {
               keepInPrimary = true;
               break;
             }
-            // If the segment contains ref.funcs from more than one secondary
-            // modules, keep it in the primary.
-            if (foundSecondary && secondaryIndex != it->second) {
-              keepInPrimary = true;
-              break;
+            if (std::find(secIndices.begin(), secIndices.end(), it->second) ==
+                secIndices.end()) {
+              secIndices.push_back(it->second);
             }
-            // This segment contains ref.funcs from a single secondary module.
-            foundSecondary = true;
-            secondaryIndex = it->second;
           }
         }
-        if (!keepInPrimary && foundSecondary) {
-          owner = secondaries[secondaryIndex].get();
+        if (!keepInPrimary && !secIndices.empty()) {
+          if (secIndices.size() == 1) {
+            owner = secondaries[secIndices[0]].get();
+          } else if (config.deferredMap) {
+            for (Index candIdx : secIndices) {
+              Module* candMod = secondaries[candIdx].get();
+              bool allDom = true;
+              for (Index otherIdx : secIndices) {
+                if (!moduleDominates(secondaries[otherIdx].get(), candMod)) {
+                  allDom = false;
+                  break;
+                }
+              }
+              if (allDom) {
+                owner = candMod;
+                break;
+              }
+            }
+          }
         }
       }
     }
@@ -1533,12 +1764,6 @@ void ModuleSplitter::shareImportableItems() {
       if (tracker.isUnused<T>(element->name)) {
         // If this element is not used anywhere, just remove it
         elementsToRemove.insert(element->name);
-      } else if (tracker.usedBySingleSecondary<T>(element->name)) {
-        // If this element is used in a single secondary module, move it to the
-        // secondary module
-        auto* secondary = tracker.getUsingSecondaries<T>(element->name)[0];
-        copyElement(element.get(), *secondary);
-        elementsToRemove.insert(element->name);
       } else if (canCopy) {
         // If this element is copyable (an imported function or a copyable
         // immutable global), copy it to all using secondary modules to reduce
@@ -1551,20 +1776,44 @@ void ModuleSplitter::shareImportableItems() {
           copyElement(element.get(), *secondary);
         }
       } else {
-        // If this element is used by multiple modules (primary + multiple
-        // secondaries or just multiple secondaries), export them from the
-        // primary module and import them from using secondary modules.
-        // We only import and export Importables, i.e., we don't do this for
-        // segments.
-        if constexpr (std::is_base_of_v<Importable, T>) {
-          for (auto* secondary :
-               tracker.getUsingSecondaries<T>(element->name)) {
-            auto* secondaryElement = copyElement(element.get(), *secondary);
-            if constexpr (std::is_same_v<T, Global> ||
-                          std::is_same_v<T, Table>) {
-              secondaryElement->init = nullptr;
+        Module* owner = tracker.getOwner<T>(element->name);
+        assert(owner);
+        if (owner != &primary) {
+          // Owned by a secondary module (either sole user, or a dominating
+          // secondary module when a deferred map is provided): move the
+          // definition to `owner`, export it if other secondaries also use it,
+          // and import it in those other secondaries.
+          auto* domElement = copyElement(element.get(), *owner);
+          if constexpr (std::is_base_of_v<Importable, T>) {
+            for (auto* secondary :
+                 tracker.getUsingSecondaries<T>(element->name)) {
+              if (secondary == owner) {
+                continue;
+              }
+              auto* secondaryElement = copyElement(element.get(), *secondary);
+              if constexpr (std::is_same_v<T, Global> ||
+                            std::is_same_v<T, Table>) {
+                secondaryElement->init = nullptr;
+              }
+              makeImportExport(
+                *owner, *domElement, *secondaryElement, exportName, kind);
             }
-            makeImportExport(*element, *secondaryElement, exportName, kind);
+          }
+          elementsToRemove.insert(element->name);
+        } else {
+          // Owned by primary: export from primary and import into using
+          // secondary modules.
+          if constexpr (std::is_base_of_v<Importable, T>) {
+            for (auto* secondary :
+                 tracker.getUsingSecondaries<T>(element->name)) {
+              auto* secondaryElement = copyElement(element.get(), *secondary);
+              if constexpr (std::is_same_v<T, Global> ||
+                            std::is_same_v<T, Table>) {
+                secondaryElement->init = nullptr;
+              }
+              makeImportExport(
+                primary, *element, *secondaryElement, exportName, kind);
+            }
           }
         }
       }
@@ -1623,29 +1872,25 @@ void ModuleSplitter::shareImportableItems() {
 
 void ModuleSplitter::indirectReferencesToSecondaryFunctions() {
   // Turn references to secondary functions into references to thunks that
-  // perform a direct call to the original referent. The direct calls in the
-  // thunks will be handled like all other cross-module calls later, in
-  // |indirectCallsToSecondaryFunctions|.
+  // perform a direct call to the original referent (unless the target function's
+  // secondary module dominates the referring module, in which case the function
+  // can be exported and imported directly).
   struct Gatherer : public PostWalker<Gatherer> {
     ModuleSplitter& parent;
 
     Gatherer(ModuleSplitter& parent) : parent(parent) {}
 
-    // Collect RefFuncs in a map from the function name to all RefFuncs that
-    // refer to it. We only collect this for secondary funcs.
-    InsertOrderedMap<Name, std::vector<RefFunc*>> map;
+    // Collect (referring module, RefFunc*) pairs for cross-module secondary
+    // function references.
+    InsertOrderedMap<Name, std::vector<std::pair<Module*, RefFunc*>>> map;
 
     void visitRefFunc(RefFunc* curr) {
       Module* currModule = getModule();
-      // Add ref.func to the map when
-      // 1. ref.func's target func is in one of the secondary modules and
-      // 2. the current module is a different module (either the primary module
-      //    or a different secondary module)
       if (parent.allSecondaryFuncs.contains(curr->func) &&
           (currModule == &parent.primary ||
            parent.secondaries.at(parent.funcToSecondaryIndex.at(curr->func))
                .get() != currModule)) {
-        map[curr->func].push_back(curr);
+        map[curr->func].push_back({currModule, curr});
       }
     }
   } gatherer(*this);
@@ -1668,27 +1913,54 @@ void ModuleSplitter::indirectReferencesToSecondaryFunctions() {
     }
   }
 
-  // Fix up what we found: Generate trampolines as described earlier, and apply
-  // them.
-  Builder builder(primary);
-  // Generate the new trampoline function and add it to the module.
-  for (auto& [name, refFuncs] : gatherer.map) {
-    // Find the relevant (non-ignored) RefFuncs. If there are none, we can skip
-    // creating a thunk entirely.
-    std::vector<RefFunc*> relevantRefFuncs;
-    for (auto* refFunc : refFuncs) {
+  for (auto& [name, refPairs] : gatherer.map) {
+    Module* targetModule = secondaries.at(funcToSecondaryIndex.at(name)).get();
+    std::set<Module*> dominatedUsers;
+    std::vector<std::pair<Module*, RefFunc*>> nonDominatedRefs;
+    SmallVector<Module*, 4> nonDomModules;
+
+    for (auto& [currMod, refFunc] : refPairs) {
       assert(refFunc->func == name);
-      if (!ignore.contains(refFunc)) {
-        relevantRefFuncs.push_back(refFunc);
+      if (ignore.contains(refFunc)) {
+        continue;
+      }
+      if (currMod != &primary && moduleDominates(targetModule, currMod)) {
+        dominatedUsers.insert(currMod);
+      } else {
+        nonDominatedRefs.push_back({currMod, refFunc});
+        if (std::find(nonDomModules.begin(), nonDomModules.end(), currMod) ==
+            nonDomModules.end()) {
+          nonDomModules.push_back(currMod);
+        }
       }
     }
-    if (relevantRefFuncs.empty()) {
+
+    if (!dominatedUsers.empty()) {
+      exportImportFunction(*targetModule, name, dominatedUsers);
+    }
+
+    if (nonDominatedRefs.empty()) {
       continue;
     }
 
-    Name trampoline = getTrampoline(name);
-    // Update RefFuncs to refer to it.
-    for (auto* refFunc : relevantRefFuncs) {
+    Module* trampOwner = findDominatorModule(nonDomModules);
+    assert(trampOwner);
+    Name trampoline = getTrampoline(*trampOwner, name);
+
+    if (trampOwner != &primary) {
+      std::set<Module*> otherUsers;
+      for (Module* m : nonDomModules) {
+        if (m != trampOwner) {
+          otherUsers.insert(m);
+        }
+      }
+      if (!otherUsers.empty()) {
+        exportImportFunction(*trampOwner, trampoline, otherUsers);
+      }
+    }
+
+    for (auto& [currMod, refFunc] : nonDominatedRefs) {
+      (void)currMod;
       refFunc->func = trampoline;
     }
   }
@@ -1696,10 +1968,13 @@ void ModuleSplitter::indirectReferencesToSecondaryFunctions() {
 
 void ModuleSplitter::indirectCallsToSecondaryFunctions() {
   // Update direct calls of secondary functions to be indirect calls of their
-  // corresponding table indices instead.
+  // corresponding table indices instead, unless the callee's secondary module
+  // dominates the caller's secondary module (in which case we export/import it
+  // directly).
   struct CallIndirector : public PostWalker<CallIndirector> {
     ModuleSplitter& parent;
     std::unordered_set<Module*> dispatchTableUsingSecondaries;
+    std::map<std::pair<Index, Name>, std::set<Module*>> directSecCalls;
     CallIndirector(ModuleSplitter& parent) : parent(parent) {}
     void visitCall(Call* curr) {
       // Return if the call's target is not in one of the secondary module.
@@ -1709,10 +1984,15 @@ void ModuleSplitter::indirectCallsToSecondaryFunctions() {
       // Return if the current module is the same module as the call's target,
       // because we don't need a call_indirect within the same module.
       Module* currModule = getModule();
-      Module* calleeModule =
-        parent.secondaries.at(parent.funcToSecondaryIndex.at(curr->target))
-          .get();
+      Index calleeIdx = parent.funcToSecondaryIndex.at(curr->target);
+      Module* calleeModule = parent.secondaries.at(calleeIdx).get();
       if (currModule == calleeModule) {
+        return;
+      }
+
+      if (currModule != &parent.primary &&
+          parent.moduleDominates(calleeModule, currModule)) {
+        directSecCalls[{calleeIdx, curr->target}].insert(currModule);
         return;
       }
 
@@ -1738,6 +2018,10 @@ void ModuleSplitter::indirectCallsToSecondaryFunctions() {
   callIndirector.walkModule(&primary);
   for (auto& secondaryPtr : secondaries) {
     callIndirector.walkModule(secondaryPtr.get());
+  }
+
+  for (auto& [key, callers] : callIndirector.directSecCalls) {
+    exportImportFunction(*secondaries[key.first], key.second, callers);
   }
 
   for (auto* secondary : callIndirector.dispatchTableUsingSecondaries) {
@@ -1791,12 +2075,12 @@ void ModuleSplitter::exportImportCalledPrimaryFunctions() {
 
     // Functions referenced via `ref.func` must always be imported directly.
     for (auto& [func, modules] : refFuncs) {
-      exportImportFunction(func, modules);
+      exportImportFunction(primary, func, modules);
     }
 
     if (!useTableForCalls) {
       for (auto& [func, modules] : calledFuncs) {
-        exportImportFunction(func, modules);
+        exportImportFunction(primary, func, modules);
       }
       continue;
     }
@@ -1963,7 +2247,7 @@ void ModuleSplitter::setupTablePatching() {
               ModuleUtils::copyFunction(primaryFunc, secondary);
             }
           } else {
-            exportImportFunction(get->func, {&secondary});
+            exportImportFunction(primary, get->func, {&secondary});
           }
           auto* copied =
             ExpressionManipulator::copy(primarySeg->data[i], secondary);
@@ -2090,6 +2374,43 @@ void ModuleSplitter::setupTablePatching() {
         primary.addElementSegment(std::move(newSeg));
       }
     }
+  }
+}
+
+void ModuleSplitter::fixupImportedFuncExactness(Module& mod) {
+  if (mod.features.hasCustomDescriptors()) {
+    return;
+  }
+  struct ExactnessFixer : public PostWalker<ExactnessFixer> {
+    Module& mod;
+    ExactnessFixer(Module& mod) : mod(mod) {}
+    void visitRefFunc(RefFunc* curr) {
+      if (auto* f = mod.getFunctionOrNull(curr->func)) {
+        curr->type = f->type;
+      }
+    }
+  } fixer(mod);
+  fixer.walkModule(&mod);
+
+  bool relaxedGlobal = false;
+  for (auto& g : mod.globals) {
+    if (!g->imported() && g->init && g->type.isExact() &&
+        !g->init->type.isExact()) {
+      g->type = g->type.withInexactIfNoCustomDescs(mod.features);
+      relaxedGlobal = true;
+    }
+  }
+  if (relaxedGlobal) {
+    struct GlobalGetFixer : public PostWalker<GlobalGetFixer> {
+      Module& mod;
+      GlobalGetFixer(Module& mod) : mod(mod) {}
+      void visitGlobalGet(GlobalGet* curr) {
+        if (auto* g = mod.getGlobalOrNull(curr->name)) {
+          curr->type = g->type;
+        }
+      }
+    } gfixer(mod);
+    gfixer.walkModule(&mod);
   }
 }
 

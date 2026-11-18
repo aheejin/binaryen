@@ -71,6 +71,7 @@ struct WasmSplitOptions : ToolOptions {
   std::optional<std::string> exportPrefix;
 
   std::string manifestFile;
+  std::string deferredMapFile;
   std::string outPrefix;
 
   // A hack to ensure the split and instrumented modules have the same table
