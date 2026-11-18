@@ -50,6 +50,7 @@ struct WasmSplitOptions : ToolOptions {
   bool symbolMap = false;
   bool placeholderMap = false;
   bool stripDebug = false;
+  bool tablePrimaryCalls = false;
 
   std::string profileFile;
   std::string profileExport = DEFAULT_PROFILE_EXPORT;

@@ -348,6 +348,16 @@ WasmSplitOptions::WasmSplitOptions()
          {Mode::Split, Mode::MultiSplit, Mode::Instrument},
          Options::Arguments::Zero,
          [&](Options* o, const std::string& arguments) { stripDebug = true; })
+    .add("--table-primary-calls",
+         "",
+         "Call primary functions from secondary modules via the dispatch table "
+         "instead of importing them",
+         WasmSplitOption,
+         {Mode::Split, Mode::MultiSplit},
+         Options::Arguments::Zero,
+         [&](Options* o, const std::string& arguments) {
+           tablePrimaryCalls = true;
+         })
     .add("--traps-never-happen",
          "-tnh",
          "Split under the helpful assumption that no trap is reached at "

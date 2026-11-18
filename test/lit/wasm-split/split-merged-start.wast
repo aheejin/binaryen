@@ -5,6 +5,11 @@
 ;; RUN: wasm-dis %t1.wasm | filecheck %s --check-prefix=MOD1
 ;; RUN: wasm-dis %t2.wasm | filecheck %s --check-prefix=MOD2
 
+;; RUN: wasm-split -all -g --multi-split --no-placeholders --table-primary-calls %s --manifest %s.manifest --out-prefix=%t.tbl -o %t.tbl.wasm
+;; RUN: wasm-dis %t.tbl.wasm | filecheck %s --check-prefix=TBL-PRIMARY
+;; RUN: wasm-dis %t.tbl1.wasm | filecheck %s --check-prefix=TBL-MOD1
+;; RUN: wasm-dis %t.tbl2.wasm | filecheck %s --check-prefix=TBL-MOD2
+
 ;; $sec1_start moves into 1.wasm directly as its start function.
 ;; $sec2_start references an active data segment, so its body stays in the
 ;; primary module; its call must still be extracted from the primary start
@@ -14,8 +19,12 @@
  ;; PRIMARY:      (type $0 (func))
 
  ;; PRIMARY:      (memory $mem 1)
+ ;; TBL-PRIMARY:      (type $0 (func))
+
+ ;; TBL-PRIMARY:      (memory $mem 1)
  (memory $mem 1)
  ;; PRIMARY:      (data $seg (i32.const 0) "abcd")
+ ;; TBL-PRIMARY:      (data $seg (i32.const 0) "abcd")
  (data $seg (i32.const 0) "abcd")
 
  ;; PRIMARY:      (table $0 1 funcref)
@@ -25,11 +34,21 @@
  ;; PRIMARY:      (export "table" (table $0))
 
  ;; PRIMARY:      (start $merged_start)
+ ;; TBL-PRIMARY:      (table $0 2 funcref)
+
+ ;; TBL-PRIMARY:      (elem $0 (i32.const 1) $sec2_start)
+
+ ;; TBL-PRIMARY:      (export "table" (table $0))
+
+ ;; TBL-PRIMARY:      (start $merged_start)
  (start $merged_start)
 
  ;; PRIMARY:      (func $merged_start
  ;; PRIMARY-NEXT:  (call $prim_init)
  ;; PRIMARY-NEXT: )
+ ;; TBL-PRIMARY:      (func $merged_start
+ ;; TBL-PRIMARY-NEXT:  (call $prim_init)
+ ;; TBL-PRIMARY-NEXT: )
  (func $merged_start
   (call $prim_init)
   (call $sec1_start)
@@ -43,6 +62,13 @@
  ;; PRIMARY-NEXT:   )
  ;; PRIMARY-NEXT:  )
  ;; PRIMARY-NEXT: )
+ ;; TBL-PRIMARY:      (func $prim_init
+ ;; TBL-PRIMARY-NEXT:  (drop
+ ;; TBL-PRIMARY-NEXT:   (i32.load
+ ;; TBL-PRIMARY-NEXT:    (i32.const 0)
+ ;; TBL-PRIMARY-NEXT:   )
+ ;; TBL-PRIMARY-NEXT:  )
+ ;; TBL-PRIMARY-NEXT: )
  (func $prim_init
   (drop (i32.load (i32.const 0)))
  )
@@ -56,6 +82,15 @@
  ;; MOD1-NEXT:   (i32.const 20)
  ;; MOD1-NEXT:  )
  ;; MOD1-NEXT: )
+ ;; TBL-MOD1:      (type $0 (func))
+
+ ;; TBL-MOD1:      (start $sec1_start)
+
+ ;; TBL-MOD1:      (func $sec1_start
+ ;; TBL-MOD1-NEXT:  (drop
+ ;; TBL-MOD1-NEXT:   (i32.const 20)
+ ;; TBL-MOD1-NEXT:  )
+ ;; TBL-MOD1-NEXT: )
  (func $sec1_start
   (drop (i32.const 20))
  )
@@ -66,6 +101,12 @@
  ;; PRIMARY-NEXT:   (i32.const 0)
  ;; PRIMARY-NEXT:  )
  ;; PRIMARY-NEXT: )
+ ;; TBL-PRIMARY:      (func $sec2_start
+ ;; TBL-PRIMARY-NEXT:  (data.drop $seg)
+ ;; TBL-PRIMARY-NEXT:  (call_indirect (type $0)
+ ;; TBL-PRIMARY-NEXT:   (i32.const 0)
+ ;; TBL-PRIMARY-NEXT:  )
+ ;; TBL-PRIMARY-NEXT: )
  (func $sec2_start
   (data.drop $seg)
   (call $sec2_helper)
@@ -86,6 +127,19 @@
  ;; MOD2-NEXT:   (i32.const 30)
  ;; MOD2-NEXT:  )
  ;; MOD2-NEXT: )
+ ;; TBL-MOD2:      (type $0 (func))
+
+ ;; TBL-MOD2:      (import "primary" "table" (table $timport$0 2 funcref))
+
+ ;; TBL-MOD2:      (elem $0 (i32.const 0) $sec2_helper)
+
+ ;; TBL-MOD2:      (start $1)
+
+ ;; TBL-MOD2:      (func $sec2_helper
+ ;; TBL-MOD2-NEXT:  (drop
+ ;; TBL-MOD2-NEXT:   (i32.const 30)
+ ;; TBL-MOD2-NEXT:  )
+ ;; TBL-MOD2-NEXT: )
  (func $sec2_helper
   (drop (i32.const 30))
  )
@@ -93,3 +147,9 @@
 ;; MOD2:      (func $1
 ;; MOD2-NEXT:  (call $sec2_start)
 ;; MOD2-NEXT: )
+
+;; TBL-MOD2:      (func $1
+;; TBL-MOD2-NEXT:  (call_indirect (type $0)
+;; TBL-MOD2-NEXT:   (i32.const 1)
+;; TBL-MOD2-NEXT:  )
+;; TBL-MOD2-NEXT: )
