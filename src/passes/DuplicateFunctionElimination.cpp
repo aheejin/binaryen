@@ -23,6 +23,7 @@
 #include "ir/function-utils.h"
 #include "ir/hashed.h"
 #include "ir/module-utils.h"
+#include "ir/split-manifest.h"
 #include "ir/utils.h"
 #include "opt-utils.h"
 #include "pass.h"
@@ -52,15 +53,20 @@ struct DuplicateFunctionElimination : public Pass {
     } else {
       limit = 1;
     }
+    auto splitManifest = SplitManifest::load(options);
     while (limit > 0) {
       limit--;
       // Hash all the functions
       auto hashes = FunctionHasher::createMap(module);
       FunctionHasher(&hashes).run(getPassRunner(), module);
-      // Find hash-equal groups
-      std::map<uint32_t, std::vector<Function*>> hashGroups;
+      // Find hash-equal groups. When a split manifest is provided, only merge
+      // duplicate functions within the same output module so we never introduce
+      // cross-module calls that violate deferred module loading order.
+      std::map<std::pair<uint32_t, Name>, std::vector<Function*>> hashGroups;
       ModuleUtils::iterDefinedFunctions(*module, [&](Function* func) {
-        hashGroups[hashes[func]].push_back(func);
+        Name owner =
+          splitManifest ? splitManifest->getFuncOwner(func->name) : Name();
+        hashGroups[{hashes[func], owner}].push_back(func);
       });
       // Find actually equal functions and prepare to replace them
       std::map<Name, Name> replacements;

@@ -1,0 +1,10 @@
+mod1:
+sec1_dup_prim
+sec1_a
+sec1_b
+sec1_only
+sec1_caller
+
+mod2:
+sec2_only
+sec2_caller
