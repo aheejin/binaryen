@@ -20,10 +20,13 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include "ir/deferred-map.h"
 #include "ir/module-utils.h"
 #include "ir/properties.h"
 #include "pass.h"
@@ -34,11 +37,15 @@
 namespace wasm {
 
 // Tracks secondary module function ownership loaded from a wasm-split manifest
-// file passed via `--pass-arg=split-manifest@<filename>`.
+// file passed via `--pass-arg=split-manifest@<filename>`, along with an
+// optional deferred loading map passed via `--pass-arg=deferred-map@<json>`.
 // An empty `Name()` represents the primary module.
 struct SplitManifest {
   std::unordered_map<Name, Name> funcToModule;
   std::unordered_map<Name, Name> elemToModule;
+  std::vector<Name> secondaryModules;
+  std::shared_ptr<const DeferredMap> deferredMap;
+  std::optional<DeferredMap::DominatorIndex> domIndex;
 
   bool empty() const { return funcToModule.empty() && elemToModule.empty(); }
 
@@ -62,18 +69,55 @@ struct SplitManifest {
 
   bool isSecondaryFunc(Name func) const { return funcToModule.contains(func); }
 
+  // Returns true if `dom` is guaranteed to be loaded before or together with
+  // `user`. When no `deferredMap` is loaded, only primary (`!dom.is()`) and
+  // identical modules (`dom == user`) dominate `user`.
+  bool dominates(Name dom, Name user) const {
+    if (!dom.is()) {
+      return true;
+    }
+    if (!user.is()) {
+      return false;
+    }
+    if (dom == user) {
+      return true;
+    }
+    if (deferredMap) {
+      return deferredMap->dominates(dom, user);
+    }
+    return false;
+  }
+
+  uint32_t getModuleLoadCount(Name mod) const {
+    if (!mod.is() || !deferredMap) {
+      return 0;
+    }
+    Name norm = DeferredMap::normalizeModuleName(mod);
+    if (auto it = deferredMap->modules.find(norm);
+        it != deferredMap->modules.end()) {
+      return it->second.popcount;
+    }
+    return 0;
+  }
+
   static std::shared_ptr<const SplitManifest> load(const PassOptions& options) {
     auto it = options.arguments.find("split-manifest");
     if (it == options.arguments.end() || it->second.empty()) {
       return nullptr;
     }
     const auto& filename = it->second;
+    std::string dmapFilename;
+    if (auto dit = options.arguments.find("deferred-map");
+        dit != options.arguments.end()) {
+      dmapFilename = dit->second;
+    }
+    std::string cacheKey = filename + '\n' + dmapFilename;
 
     static std::mutex mutex;
     static std::unordered_map<std::string, std::shared_ptr<SplitManifest>>
       cache;
     std::lock_guard<std::mutex> lock(mutex);
-    auto& entry = cache[filename];
+    auto& entry = cache[cacheKey];
     if (entry) {
       return entry;
     }
@@ -84,6 +128,7 @@ struct SplitManifest {
     }
 
     auto manifest = std::make_shared<SplitManifest>();
+    std::unordered_set<Name> seenModules;
     std::string line;
     bool newSection = true;
     Name currModule;
@@ -101,6 +146,9 @@ struct SplitManifest {
           name = name.substr(0, name.size() - 1);
         }
         currModule = name;
+        if (seenModules.insert(currModule).second) {
+          manifest->secondaryModules.push_back(currModule);
+        }
         newSection = false;
         continue;
       }
@@ -109,6 +157,14 @@ struct SplitManifest {
         continue;
       }
       manifest->funcToModule[name] = currModule;
+    }
+
+    if (!dmapFilename.empty()) {
+      manifest->deferredMap = DeferredMap::loadFromFile(dmapFilename);
+      if (manifest->deferredMap) {
+        manifest->domIndex.emplace(*manifest->deferredMap,
+                                   manifest->secondaryModules);
+      }
     }
 
     entry = manifest;
