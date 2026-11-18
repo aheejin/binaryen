@@ -1991,7 +1991,7 @@ void ModuleSplitter::indirectCallsToSecondaryFunctions() {
         return;
       }
 
-      if (currModule != &parent.primary &&
+      if (!parent.config.tableSecondaryCalls && currModule != &parent.primary &&
           parent.moduleDominates(calleeModule, currModule)) {
         directSecCalls[{calleeIdx, curr->target}].insert(currModule);
         return;

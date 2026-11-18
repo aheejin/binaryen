@@ -369,6 +369,16 @@ WasmSplitOptions::WasmSplitOptions()
          [&](Options* o, const std::string& arguments) {
            tablePrimaryCalls = true;
          })
+    .add("--table-secondary-calls",
+         "",
+         "When --deferred-map is used, still call dominated secondary "
+         "functions via the dispatch table instead of importing them directly",
+         WasmSplitOption,
+         {Mode::MultiSplit},
+         Options::Arguments::Zero,
+         [&](Options* o, const std::string& arguments) {
+           tableSecondaryCalls = true;
+         })
     .add("--traps-never-happen",
          "-tnh",
          "Split under the helpful assumption that no trap is reached at "

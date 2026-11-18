@@ -91,6 +91,10 @@ struct Config {
   // secondary modules so shared items can be placed in dominating secondary
   // modules instead of the primary module.
   std::shared_ptr<const DeferredMap> deferredMap;
+  // When `deferredMap` is provided, whether dominated cross-secondary calls
+  // should still use the shared dispatch table instead of direct exports and
+  // imports between secondary modules.
+  bool tableSecondaryCalls = false;
 };
 
 struct Results {
