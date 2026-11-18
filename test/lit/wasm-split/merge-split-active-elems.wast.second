@@ -1,0 +1,8 @@
+(module
+  (import "first" "tags" (table $tags 4 i31ref))
+  (elem (table $tags) (i32.const 2) i31ref (item (ref.i31 (i32.const 22))))
+
+  (func $sec_fn (export "sec_fn") (result i32)
+    (i31.get_u (table.get $tags (i32.const 2)))
+  )
+)

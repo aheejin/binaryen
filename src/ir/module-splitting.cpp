@@ -438,6 +438,7 @@ struct ModuleSplitter {
   std::unordered_set<Name> primaryFuncs;
   std::unordered_set<Name> allSecondaryFuncs;
   std::unordered_map<Name, Index> funcToSecondaryIndex;
+  std::unordered_map<Name, Index> elemToSecondaryIndex;
 
   TableSlotManager tableManager;
 
@@ -516,6 +517,17 @@ std::unique_ptr<Module> ModuleSplitter::initSecondary(const Module& primary) {
 }
 
 void ModuleSplitter::classifyFunctions() {
+  if (!config.usePlaceholders) {
+    for (Index i = 0; i < config.secondaryElems.size(); ++i) {
+      for (Name elem : config.secondaryElems[i]) {
+        if (auto* seg = primary.getElementSegmentOrNull(elem);
+            seg && seg->isActive() && !seg->type.isFunction()) {
+          elemToSecondaryIndex[elem] = i;
+        }
+      }
+    }
+  }
+
   // Find functions that refer to data or element segments. These functions must
   // remain in the primary module because segments cannot be exported to be
   // accessed from the secondary module.
@@ -1262,42 +1274,65 @@ void ModuleSplitter::computeUsedItems() {
   ModuleUtils::iterActiveElementSegments(primary, [&](ElementSegment* segment) {
     Module* owner = tracker.getOwner<Table>(segment->table);
 
-    // If placeholders are NOT used, and if all functions in an element segment
-    // belong to a single secondary module, we can move the segment to that
-    // secondary module, because those functions aren't available until the
-    // secondary module is loaded anyway.
-    if (!config.usePlaceholders && segment->type.isFunction() &&
-        owner == &primary) {
-      bool foundSecondary = false;
-      Index secondaryIndex = 0;
-      bool keepInPrimary = false;
-      for (auto* item : segment->data) {
-        if (item->is<GlobalGet>()) {
-          // If we encounter a global.get, we just keep the segment in the
-          // primary module. TODO Consider moving this if this global is in a
-          // secondary module.
-          keepInPrimary = true;
-          break;
-        } else if (auto* ref = item->dynCast<RefFunc>()) {
-          // If this ref.func is in the primary module, keep the segment there.
-          auto it = funcToSecondaryIndex.find(ref->func);
-          if (it == funcToSecondaryIndex.end()) {
-            keepInPrimary = true;
-            break;
+    if (!config.usePlaceholders &&
+        (owner != nullptr || primary.getTable(segment->table)->imported())) {
+      if (auto it = elemToSecondaryIndex.find(segment->name);
+          it != elemToSecondaryIndex.end()) {
+        bool canMove = true;
+        if (!primary.features.hasGC()) {
+          auto checkGlobals = [&](Expression* expr) {
+            if (!expr) {
+              return;
+            }
+            for (auto* get : FindAll<GlobalGet>(expr).list) {
+              if (!primary.getGlobal(get->name)->imported()) {
+                canMove = false;
+              }
+            }
+          };
+          checkGlobals(segment->offset);
+          for (auto* item : segment->data) {
+            checkGlobals(item);
           }
-          // If the segment contains ref.funcs from more than one secondary
-          // modules, keep it in the primary.
-          if (foundSecondary && secondaryIndex != it->second) {
-            keepInPrimary = true;
-            break;
-          }
-          // This segment contains ref.funcs from a single secondary module.
-          foundSecondary = true;
-          secondaryIndex = it->second;
         }
-      }
-      if (!keepInPrimary && foundSecondary) {
-        owner = secondaries[secondaryIndex].get();
+        owner = canMove ? secondaries[it->second].get() : &primary;
+      } else if (segment->type.isFunction() && owner == &primary) {
+        // If placeholders are NOT used, and if all functions in an element
+        // segment belong to a single secondary module, we can move the segment
+        // to that secondary module, because those functions aren't available
+        // until the secondary module is loaded anyway.
+        bool foundSecondary = false;
+        Index secondaryIndex = 0;
+        bool keepInPrimary = false;
+        for (auto* item : segment->data) {
+          if (item->is<GlobalGet>()) {
+            // If we encounter a global.get, we just keep the segment in the
+            // primary module. TODO Consider moving this if this global is in a
+            // secondary module.
+            keepInPrimary = true;
+            break;
+          } else if (auto* ref = item->dynCast<RefFunc>()) {
+            // If this ref.func is in the primary module, keep the segment
+            // there.
+            auto it = funcToSecondaryIndex.find(ref->func);
+            if (it == funcToSecondaryIndex.end()) {
+              keepInPrimary = true;
+              break;
+            }
+            // If the segment contains ref.funcs from more than one secondary
+            // modules, keep it in the primary.
+            if (foundSecondary && secondaryIndex != it->second) {
+              keepInPrimary = true;
+              break;
+            }
+            // This segment contains ref.funcs from a single secondary module.
+            foundSecondary = true;
+            secondaryIndex = it->second;
+          }
+        }
+        if (!keepInPrimary && foundSecondary) {
+          owner = secondaries[secondaryIndex].get();
+        }
       }
     }
 

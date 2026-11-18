@@ -35,14 +35,19 @@ class EffectAnalyzer {
 public:
   EffectAnalyzer(const PassOptions& passOptions, const Module& module)
     : ignoreImplicitTraps(passOptions.ignoreImplicitTraps),
-      trapsNeverHappen(passOptions.trapsNeverHappen), branchesOut(false),
+      trapsNeverHappen(passOptions.trapsNeverHappen),
+      blockTableGetImplicitTrap(
+        passOptions.ignoreImplicitTraps &&
+        passOptions.arguments.contains("split-manifest")),
+      branchesOut(false),
       calls(false), readsMemory(false), writesMemory(false),
       readsSharedMemory(false), writesSharedMemory(false), readsTable(false),
       writesTable(false), readsMutableStruct(false), writesStruct(false),
       readsSharedMutableStruct(false), writesSharedStruct(false),
       readsMutableArray(false), writesArray(false),
       readsSharedMutableArray(false), writesSharedArray(false), trap(false),
-      implicitTrap(false), throws_(false), danglingPop(false),
+      implicitTrap(false),
+      throws_(false), danglingPop(false),
       mayNotReturn(false), hasReturnCallThrow(false), suspends(false),
       module(module), features(module.features) {}
 
@@ -60,6 +65,7 @@ public:
 
   bool ignoreImplicitTraps : 1;
   bool trapsNeverHappen : 1;
+  bool blockTableGetImplicitTrap : 1;
 
   // Definitely branches out of this expression, or does a return, etc.
   // breakTargets tracks individual targets, which we may eventually see are
@@ -984,7 +990,11 @@ private:
     void visitRefEq(RefEq* curr) {}
     void visitTableGet(TableGet* curr) {
       parent.readsTable = true;
-      parent.implicitTrap = true;
+      if (parent.blockTableGetImplicitTrap) {
+        parent.trap = true;
+      } else {
+        parent.implicitTrap = true;
+      }
     }
     void visitTableSet(TableSet* curr) {
       parent.writesTable = true;

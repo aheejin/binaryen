@@ -411,11 +411,14 @@ void multiSplitModule(const WasmSplitOptions& options) {
 
   // The module for which we are currently parsing a set of functions.
   Name currModule;
-  // The set of functions we are currently inserting into.
+  // The set of functions and active element segments we are currently inserting
+  // into.
   std::set<Name>* currFuncs = nullptr;
-  // Map functions to their modules to ensure no function is assigned to
-  // multiple modules.
+  std::set<Name>* currElems = nullptr;
+  // Map functions and element segments to their modules to ensure none is
+  // assigned to multiple modules.
   std::unordered_map<Name, Name> funcModules;
+  std::unordered_map<Name, Name> elemModules;
 
   ModuleSplitting::Config config;
   setCommonSplitConfigs(config, options);
@@ -424,9 +427,13 @@ void multiSplitModule(const WasmSplitOptions& options) {
   bool newSection = true;
   std::unordered_set<Name> moduleNameSet;
   while (std::getline(manifest, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
     if (line.empty()) {
       newSection = true;
-      if (currFuncs->empty() && !options.quiet) {
+      if (currFuncs && currFuncs->empty() && currElems->empty() &&
+          !options.quiet) {
         std::cerr << "warning: Module " << currModule << " will be empty\n";
       }
       continue;
@@ -445,12 +452,33 @@ void multiSplitModule(const WasmSplitOptions& options) {
       currModule = name;
       moduleNameSet.insert(currModule);
       config.secondaryNames.push_back(currModule);
-      config.secondaryFuncs.emplace_back(std::set<Name>());
+      config.secondaryFuncs.emplace_back();
+      config.secondaryElems.emplace_back();
       currFuncs = &config.secondaryFuncs.back();
+      currElems = &config.secondaryElems.back();
       newSection = false;
       continue;
     }
-    assert(currFuncs);
+    assert(currFuncs && currElems);
+    if (line.rfind("elem:", 0) == 0) {
+      Name elemName = line.substr(5);
+      auto* seg = wasm.getElementSegmentOrNull(elemName);
+      if (!seg || seg->isPassive()) {
+        if (!options.quiet) {
+          std::cerr << "warning: active element segment " << elemName
+                    << " does not exist\n";
+        }
+        continue;
+      }
+      currElems->insert(elemName);
+      auto [it, inserted] = elemModules.insert({elemName, currModule});
+      if (!inserted && it->second != currModule) {
+        Fatal() << "Element segment " << elemName
+                << " cannot be assigned to module " << currModule
+                << "; it is already assigned to module " << it->second << '\n';
+      }
+      continue;
+    }
     if (!canSplitFunc(name, wasm, options)) {
       continue;
     }

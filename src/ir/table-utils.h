@@ -191,7 +191,8 @@ using TableInfoMap = std::unordered_map<Name, TableInfo>;
 // contents of the tables are immutable (that is, existing data is not
 // overwritten, but new things may be appended).
 TableInfoMap computeTableInfo(Module& wasm,
-                              bool initialContentsImmutable = false);
+                              bool initialContentsImmutable = false,
+                              const PassOptions* options = nullptr);
 
 } // namespace wasm::TableUtils
 

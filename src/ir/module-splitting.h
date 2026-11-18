@@ -58,6 +58,9 @@ struct Config {
   // may not include imported functions, which are always kept in the primary
   // module regardless.
   std::vector<std::set<Name>> secondaryFuncs;
+  // Optional per-secondary-module sets of active element segments to move to
+  // that secondary module when `usePlaceholders` is false.
+  std::vector<std::set<Name>> secondaryElems;
   // A vector of names of the secondary modules.
   std::vector<Name> secondaryNames;
   // Whether to import placeholder functions into the primary module that will
