@@ -46,6 +46,7 @@
 #include "ir/drop.h"
 #include "ir/possible-contents.h"
 #include "ir/properties.h"
+#include "ir/split-manifest.h"
 #include "ir/utils.h"
 #include "pass.h"
 #include "wasm.h"
@@ -75,12 +76,18 @@ struct GUFAOptimizer
   //       up with casts that are needed for validation that were not present
   //       before.
   bool castAll;
+  const NonCopyableGlobalOwners* globalOwners;
 
-  GUFAOptimizer(ContentOracle& oracle, bool optimizing, bool castAll)
-    : oracle(oracle), optimizing(optimizing), castAll(castAll) {}
+  GUFAOptimizer(ContentOracle& oracle,
+                bool optimizing,
+                bool castAll,
+                const NonCopyableGlobalOwners* globalOwners)
+    : oracle(oracle), optimizing(optimizing), castAll(castAll),
+      globalOwners(globalOwners) {}
 
   std::unique_ptr<Pass> create() override {
-    return std::make_unique<GUFAOptimizer>(oracle, optimizing, castAll);
+    return std::make_unique<GUFAOptimizer>(
+      oracle, optimizing, castAll, globalOwners);
   }
 
   bool optimized = false;
@@ -156,6 +163,15 @@ struct GUFAOptimizer
     }
 
     auto* c = contents.makeExpression(wasm);
+    if (globalOwners) {
+      if (auto* get = c->dynCast<GlobalGet>()) {
+        auto* existingGet = curr->dynCast<GlobalGet>();
+        if ((!existingGet || existingGet->name != get->name) &&
+            !globalOwners->canEmitInFunc(get->name, getFunction()->name)) {
+          return;
+        }
+      }
+    }
 
     // We can only place the constant value here if it has the right type. For
     // example, a block may return (ref any), that is, not allow a null, but in
@@ -408,7 +424,10 @@ struct GUFAPass : public Pass {
 
   void run(Module* module) override {
     ContentOracle oracle(*module, getPassOptions());
-    GUFAOptimizer(oracle, optimizing, castAll).run(getPassRunner(), module);
+    auto globalOwners = NonCopyableGlobalOwners::compute(
+      *module, SplitManifest::load(getPassOptions()));
+    GUFAOptimizer(oracle, optimizing, castAll, globalOwners.get())
+      .run(getPassRunner(), module);
   }
 };
 

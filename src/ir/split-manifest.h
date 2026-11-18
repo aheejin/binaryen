@@ -22,9 +22,13 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
+#include "ir/module-utils.h"
+#include "ir/properties.h"
 #include "pass.h"
 #include "support/name.h"
+#include "wasm-traversal.h"
 #include "wasm.h"
 
 namespace wasm {
@@ -112,6 +116,168 @@ struct SplitManifest {
   }
 };
 
+// Computes which non-copyable globals (mutable or generative immutable globals)
+// currently belong to a single secondary module, so interprocedural passes do
+// not propagate `global.get`/`global.set` of those globals into other modules
+// (which would force `wasm-split` to hoist them and their imports into the
+// primary module).
+struct NonCopyableGlobalOwners {
+  std::shared_ptr<const SplitManifest> manifest;
+  // Maps a non-copyable global name -> its sole secondary owner module name
+  // (`mod.is()` is always true).
+  std::unordered_map<Name, Name> singleSecOwner;
+
+  static bool isNonCopyableGlobal(Global* g, Module& wasm) {
+    return !g->imported() &&
+           (g->mutable_ ||
+            (g->init && Properties::isGenerative(g->init, nullptr, wasm)));
+  }
+
+  static std::unique_ptr<NonCopyableGlobalOwners>
+  compute(Module& wasm, std::shared_ptr<const SplitManifest> manifest) {
+    if (!manifest) {
+      return nullptr;
+    }
+    auto res = std::make_unique<NonCopyableGlobalOwners>();
+    res->manifest = manifest;
+
+    enum State : uint8_t { Unused, Single, Multi };
+    struct Usage {
+      State state = Unused;
+      Name owner; // valid when state == Single (`Name()` means primary)
+
+      void addModule(Name mod) {
+        if (state == Unused) {
+          state = Single;
+          owner = mod;
+        } else if (state == Single && owner != mod) {
+          state = Multi;
+        }
+      }
+    };
+
+    std::unordered_map<Name, Usage> usages;
+    usages.reserve(wasm.globals.size());
+
+    struct GlobalRefScanner : public PostWalker<GlobalRefScanner> {
+      std::unordered_set<Name>& globals;
+      GlobalRefScanner(std::unordered_set<Name>& globals) : globals(globals) {}
+      void visitGlobalGet(GlobalGet* curr) { globals.insert(curr->name); }
+      void visitGlobalSet(GlobalSet* curr) { globals.insert(curr->name); }
+    };
+
+    ModuleUtils::ParallelFunctionAnalysis<std::unordered_set<Name>> funcScan(
+      wasm, [&](Function* func, std::unordered_set<Name>& globals) {
+        if (!func->imported()) {
+          GlobalRefScanner(globals).walk(func->body);
+        }
+      });
+
+    for (auto& func : wasm.functions) {
+      if (func->imported()) {
+        continue;
+      }
+      Name owner = manifest->getFuncOwner(func->name);
+      for (Name g : funcScan.map[func.get()]) {
+        usages[g].addModule(owner);
+      }
+    }
+
+    auto addPrimaryNonFunc = [&](Expression* expr) {
+      if (!expr) {
+        return;
+      }
+      std::unordered_set<Name> gs;
+      GlobalRefScanner(gs).walk(expr);
+      for (Name g : gs) {
+        usages[g].addModule(Name());
+      }
+    };
+
+    for (auto& ex : wasm.exports) {
+      if (ex->kind == ExternalKind::Global) {
+        usages[*ex->getInternalName()].addModule(Name());
+      }
+    }
+    for (auto& table : wasm.tables) {
+      addPrimaryNonFunc(table->init);
+    }
+    for (auto& seg : wasm.dataSegments) {
+      if (!seg->isPassive()) {
+        addPrimaryNonFunc(seg->offset);
+      }
+    }
+    auto addModExpr = [&](Expression* expr, Name mod) {
+      if (!expr) {
+        return;
+      }
+      std::unordered_set<Name> gs;
+      GlobalRefScanner(gs).walk(expr);
+      for (Name g : gs) {
+        usages[g].addModule(mod);
+      }
+    };
+    for (auto& seg : wasm.elementSegments) {
+      Name segOwner =
+        seg->isActive() ? manifest->getElemOwner(seg->name) : Name();
+      if (!seg->isPassive()) {
+        addModExpr(seg->offset, segOwner);
+      }
+      for (auto* item : seg->data) {
+        addModExpr(item, segOwner);
+      }
+    }
+
+    // Reverse topological propagation through `wasm.globals`.
+    for (auto it = wasm.globals.rbegin(); it != wasm.globals.rend(); ++it) {
+      Global* g = it->get();
+      if (g->imported() || !g->init) {
+        continue;
+      }
+      auto uit = usages.find(g->name);
+      if (uit == usages.end() || uit->second.state == Unused) {
+        continue;
+      }
+      const Usage parentUsage = uit->second;
+      std::unordered_set<Name> deps;
+      GlobalRefScanner(deps).walk(g->init);
+      for (Name d : deps) {
+        if (d == g->name) {
+          continue;
+        }
+        auto& du = usages[d];
+        if (parentUsage.state == Multi) {
+          du.state = Multi;
+        } else if (parentUsage.state == Single) {
+          du.addModule(parentUsage.owner);
+        }
+      }
+    }
+
+    for (auto& g : wasm.globals) {
+      if (!isNonCopyableGlobal(g.get(), wasm)) {
+        continue;
+      }
+      auto uit = usages.find(g->name);
+      if (uit != usages.end() && uit->second.state == Single &&
+          uit->second.owner.is()) {
+        res->singleSecOwner[g->name] = uit->second.owner;
+      }
+    }
+
+    return res;
+  }
+
+  bool canEmitInFunc(Name global, Name func) const {
+    if (auto it = singleSecOwner.find(global); it != singleSecOwner.end()) {
+      return manifest->getFuncOwner(func) == it->second;
+    }
+    return true;
+  }
+
+};
+
 } // namespace wasm
 
 #endif // wasm_ir_split_manifest_h
+
