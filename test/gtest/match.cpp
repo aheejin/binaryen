@@ -30,335 +30,183 @@ protected:
   Builder builder{module};
 };
 
-TEST_F(MatchTest, InternalAny) {
-  // Use a variable rather than a literal to avoid -Wliteral-conversion when
-  // intentionally testing implicit float-to-int conversion.
-  float f = 4.2f;
+TEST_F(MatchTest, Any) {
+  Expression* builtNop = builder.makeNop();
+  Expression* builtFence = builder.makeAtomicFence(MemoryOrder::SeqCst);
 
-  EXPECT_TRUE(Internal::Any<int32_t>(nullptr).matches(0));
-  EXPECT_TRUE(Internal::Any<int32_t>(nullptr).matches(1));
-  EXPECT_TRUE(Internal::Any<int32_t>(nullptr).matches(-1));
-  EXPECT_TRUE(Internal::Any<int32_t>(nullptr).matches(42LL));
-  EXPECT_TRUE(Internal::Any<int32_t>(nullptr).matches(f));
+  EXPECT_TRUE(matches(builtNop, any()));
+  EXPECT_TRUE(matches(builtFence, any()));
 
-  EXPECT_TRUE(Internal::Any<int64_t>(nullptr).matches(0));
-  EXPECT_TRUE(Internal::Any<int64_t>(nullptr).matches(1));
-  EXPECT_TRUE(Internal::Any<int64_t>(nullptr).matches(-1));
-  EXPECT_TRUE(Internal::Any<int64_t>(nullptr).matches(42LL));
-  EXPECT_TRUE(Internal::Any<int64_t>(nullptr).matches(f));
-
-  EXPECT_TRUE(Internal::Any<float>(nullptr).matches(0));
-  EXPECT_TRUE(Internal::Any<float>(nullptr).matches(1));
-  EXPECT_TRUE(Internal::Any<float>(nullptr).matches(-1));
-  EXPECT_TRUE(Internal::Any<float>(nullptr).matches(42LL));
-  EXPECT_TRUE(Internal::Any<float>(nullptr).matches(f));
-
-  EXPECT_TRUE(Internal::Any<double>(nullptr).matches(0));
-  EXPECT_TRUE(Internal::Any<double>(nullptr).matches(1));
-  EXPECT_TRUE(Internal::Any<double>(nullptr).matches(-1));
-  EXPECT_TRUE(Internal::Any<double>(nullptr).matches(42LL));
-  EXPECT_TRUE(Internal::Any<double>(nullptr).matches(f));
-
-  // Working as intended: cannot convert `const char [6]' to double
-  // EXPECT_TRUE(Internal::Any<double>(nullptr).matches("hello"));
-
-  {
-    int32_t val = 0xffffffff;
-    EXPECT_TRUE(Internal::Any<int32_t>(&val).matches(0));
-    EXPECT_EQ(val, 0);
-    EXPECT_TRUE(Internal::Any<int32_t>(&val).matches(1));
-    EXPECT_EQ(val, 1);
-    EXPECT_TRUE(Internal::Any<int32_t>(&val).matches(-1));
-    EXPECT_EQ(val, -1);
-    EXPECT_TRUE(Internal::Any<int32_t>(&val).matches(42LL));
-    EXPECT_EQ(val, 42);
-    EXPECT_TRUE(Internal::Any<int32_t>(&val).matches(f));
-    EXPECT_EQ(val, 4);
-  }
-
-  {
-    Expression* expr = nullptr;
-    Nop* nop = nullptr;
-
-    Expression* builtExpr = builder.makeNop();
-    Nop* builtNop = builder.makeNop();
-    AtomicFence* builtFence = builder.makeAtomicFence(MemoryOrder::SeqCst);
-
-    EXPECT_TRUE(Internal::Any(&expr).matches(builtExpr));
-    EXPECT_EQ(expr, builtExpr);
-
-    EXPECT_TRUE(Internal::Any(&expr).matches(builtNop));
-    EXPECT_EQ(expr, builtNop);
-
-    EXPECT_TRUE(Internal::Any(&expr).matches(builtFence));
-    EXPECT_EQ(expr, builtFence);
-
-    EXPECT_TRUE(Internal::Any(&nop).matches(builtExpr));
-    EXPECT_EQ(nop, builtExpr);
-
-    EXPECT_TRUE(Internal::Any(&nop).matches(builtNop));
-    EXPECT_EQ(nop, builtNop);
-
-    // Does NOT match sibling expression types. Bound variable unchanged.
-    EXPECT_FALSE(Internal::Any(&nop).matches(builtFence));
-    EXPECT_EQ(nop, builtNop);
-
-    // Working as intended: invalid conversion from Expression** to Nop**
-    // EXPECT_TRUE(Internal::Any<Nop*>(&expr).matches(builtExpr));
-  }
+  Expression* expr = nullptr;
+  EXPECT_TRUE(matches(builtNop, any(&expr)));
+  EXPECT_EQ(expr, builtNop);
+  EXPECT_TRUE(matches(builtFence, any(&expr)));
+  EXPECT_EQ(expr, builtFence);
 }
 
-TEST_F(MatchTest, InternalExact) {
-  float f = 4.2f;
-
-  EXPECT_TRUE(Internal::Exact<int32_t>(nullptr, 0).matches(0));
-  EXPECT_TRUE(Internal::Exact<int32_t>(nullptr, 1).matches(1));
-  EXPECT_TRUE(Internal::Exact<int32_t>(nullptr, -1).matches(-1));
-  EXPECT_TRUE(Internal::Exact<int32_t>(nullptr, 42).matches(42LL));
-  EXPECT_TRUE(Internal::Exact<int32_t>(nullptr, 4).matches(f));
-
-  EXPECT_FALSE(Internal::Exact<int32_t>(nullptr, 1).matches(0));
-  EXPECT_FALSE(Internal::Exact<int32_t>(nullptr, -1).matches(1));
-  EXPECT_FALSE(Internal::Exact<int32_t>(nullptr, 42).matches(-1));
-  EXPECT_FALSE(Internal::Exact<int32_t>(nullptr, 4).matches(42LL));
-  EXPECT_FALSE(Internal::Exact<int32_t>(nullptr, 0).matches(f));
-
-  {
-    Expression* expr = nullptr;
-    Nop* nop = nullptr;
-
-    Nop* builtNop = builder.makeNop();
-    Expression* builtExpr = builtNop;
-
-    EXPECT_FALSE(Internal::Exact(&expr, expr).matches(builtExpr));
-    EXPECT_TRUE(Internal::Exact(&expr, builtExpr).matches(builtExpr));
-    EXPECT_EQ(expr, builtExpr);
-
-    EXPECT_FALSE(Internal::Exact(&nop, nop).matches(builtNop));
-    EXPECT_TRUE(Internal::Exact(&nop, builtNop).matches(builtNop));
-    EXPECT_EQ(nop, builtNop);
-    nop = nullptr;
-    EXPECT_TRUE(Internal::Exact(&nop, builtNop).matches(builtExpr));
-    EXPECT_EQ(nop, builtNop);
-  }
-}
-
-TEST_F(MatchTest, InternalLiteral) {
-  Literal i32Zero(int32_t(0));
-  Literal i32One(int32_t(1));
-  Literal i32Two(int32_t(2));
-  Literal f32Zero(float(0));
-  Literal f32One(float(1));
-  Literal i64Zero(int64_t(0));
-  Literal i64One(int64_t(1));
-  Literal f64Zero(double(0));
-  Literal f64One(double(1));
-
-  auto anyBool = Internal::makeMatcher<Internal::BoolLit>(
-    nullptr, Internal::Any<bool>(nullptr));
-  EXPECT_TRUE(anyBool.matches(i32Zero));
-  EXPECT_TRUE(anyBool.matches(i32One));
-  EXPECT_FALSE(anyBool.matches(i32Two));
-  EXPECT_FALSE(anyBool.matches(f32Zero));
-  EXPECT_FALSE(anyBool.matches(f32One));
-  EXPECT_FALSE(anyBool.matches(i64Zero));
-  EXPECT_FALSE(anyBool.matches(i64One));
-  EXPECT_FALSE(anyBool.matches(f64Zero));
-  EXPECT_FALSE(anyBool.matches(f64One));
-
-  auto anyi32 = Internal::makeMatcher<Internal::I32Lit>(
-    nullptr, Internal::Any<int32_t>(nullptr));
-  EXPECT_TRUE(anyi32.matches(i32Zero));
-  EXPECT_TRUE(anyi32.matches(i32One));
-  EXPECT_FALSE(anyi32.matches(f32Zero));
-  EXPECT_FALSE(anyi32.matches(f32One));
-  EXPECT_FALSE(anyi32.matches(i64Zero));
-  EXPECT_FALSE(anyi32.matches(i64One));
-  EXPECT_FALSE(anyi32.matches(f64Zero));
-  EXPECT_FALSE(anyi32.matches(f64One));
-
-  auto onei32 = Internal::makeMatcher<Internal::I32Lit>(
-    nullptr, Internal::Exact<int32_t>(nullptr, 1));
-  EXPECT_FALSE(onei32.matches(i32Zero));
-  EXPECT_TRUE(onei32.matches(i32One));
-  EXPECT_FALSE(onei32.matches(f32Zero));
-  EXPECT_FALSE(onei32.matches(f32One));
-  EXPECT_FALSE(onei32.matches(i64Zero));
-  EXPECT_FALSE(onei32.matches(i64One));
-  EXPECT_FALSE(onei32.matches(f64Zero));
-  EXPECT_FALSE(onei32.matches(f64One));
-
-  auto anyi64 = Internal::makeMatcher<Internal::I64Lit>(
-    nullptr, Internal::Any<int64_t>(nullptr));
-  EXPECT_FALSE(anyi64.matches(i32Zero));
-  EXPECT_FALSE(anyi64.matches(i32One));
-  EXPECT_FALSE(anyi64.matches(f32Zero));
-  EXPECT_FALSE(anyi64.matches(f32One));
-  EXPECT_TRUE(anyi64.matches(i64Zero));
-  EXPECT_TRUE(anyi64.matches(i64One));
-  EXPECT_FALSE(anyi64.matches(f64Zero));
-  EXPECT_FALSE(anyi64.matches(f64One));
-
-  auto onei64 = Internal::makeMatcher<Internal::I64Lit>(
-    nullptr, Internal::Exact<int64_t>(nullptr, 1));
-  EXPECT_FALSE(onei64.matches(i32Zero));
-  EXPECT_FALSE(onei64.matches(i32One));
-  EXPECT_FALSE(onei64.matches(f32Zero));
-  EXPECT_FALSE(onei64.matches(f32One));
-  EXPECT_FALSE(onei64.matches(i64Zero));
-  EXPECT_TRUE(onei64.matches(i64One));
-  EXPECT_FALSE(onei64.matches(f64Zero));
-  EXPECT_FALSE(onei64.matches(f64One));
-
-  auto anyint = Internal::makeMatcher<Internal::IntLit>(
-    nullptr, Internal::Any<int64_t>(nullptr));
-  EXPECT_TRUE(anyint.matches(i32Zero));
-  EXPECT_TRUE(anyint.matches(i32One));
-  EXPECT_FALSE(anyint.matches(f32Zero));
-  EXPECT_FALSE(anyint.matches(f32One));
-  EXPECT_TRUE(anyint.matches(i64Zero));
-  EXPECT_TRUE(anyint.matches(i64One));
-  EXPECT_FALSE(anyint.matches(f64Zero));
-  EXPECT_FALSE(anyint.matches(f64One));
-
-  auto oneint = Internal::makeMatcher<Internal::IntLit>(
-    nullptr, Internal::Exact<int64_t>(nullptr, 1));
-  EXPECT_FALSE(oneint.matches(i32Zero));
-  EXPECT_TRUE(oneint.matches(i32One));
-  EXPECT_FALSE(oneint.matches(f32Zero));
-  EXPECT_FALSE(oneint.matches(f32One));
-  EXPECT_FALSE(oneint.matches(i64Zero));
-  EXPECT_TRUE(oneint.matches(i64One));
-  EXPECT_FALSE(oneint.matches(f64Zero));
-  EXPECT_FALSE(oneint.matches(f64One));
-
-  auto anyf32 = Internal::makeMatcher<Internal::F32Lit>(
-    nullptr, Internal::Any<float>(nullptr));
-  EXPECT_FALSE(anyf32.matches(i32Zero));
-  EXPECT_FALSE(anyf32.matches(i32One));
-  EXPECT_TRUE(anyf32.matches(f32Zero));
-  EXPECT_TRUE(anyf32.matches(f32One));
-  EXPECT_FALSE(anyf32.matches(i64Zero));
-  EXPECT_FALSE(anyf32.matches(i64One));
-  EXPECT_FALSE(anyf32.matches(f64Zero));
-  EXPECT_FALSE(anyf32.matches(f64One));
-
-  auto onef32 = Internal::makeMatcher<Internal::F32Lit>(
-    nullptr, Internal::Exact<float>(nullptr, 1));
-  EXPECT_FALSE(onef32.matches(i32Zero));
-  EXPECT_FALSE(onef32.matches(i32One));
-  EXPECT_FALSE(onef32.matches(f32Zero));
-  EXPECT_TRUE(onef32.matches(f32One));
-  EXPECT_FALSE(onef32.matches(i64Zero));
-  EXPECT_FALSE(onef32.matches(i64One));
-  EXPECT_FALSE(onef32.matches(f64Zero));
-  EXPECT_FALSE(onef32.matches(f64One));
-
-  auto anyf64 = Internal::makeMatcher<Internal::F64Lit>(
-    nullptr, Internal::Any<double>(nullptr));
-  EXPECT_FALSE(anyf64.matches(i32Zero));
-  EXPECT_FALSE(anyf64.matches(i32One));
-  EXPECT_FALSE(anyf64.matches(f32Zero));
-  EXPECT_FALSE(anyf64.matches(f32One));
-  EXPECT_FALSE(anyf64.matches(i64Zero));
-  EXPECT_FALSE(anyf64.matches(i64One));
-  EXPECT_TRUE(anyf64.matches(f64Zero));
-  EXPECT_TRUE(anyf64.matches(f64One));
-
-  auto onef64 = Internal::makeMatcher<Internal::F64Lit>(
-    nullptr, Internal::Exact<double>(nullptr, 1));
-  EXPECT_FALSE(onef64.matches(i32Zero));
-  EXPECT_FALSE(onef64.matches(i32One));
-  EXPECT_FALSE(onef64.matches(f32Zero));
-  EXPECT_FALSE(onef64.matches(f32One));
-  EXPECT_FALSE(onef64.matches(i64Zero));
-  EXPECT_FALSE(onef64.matches(i64One));
-  EXPECT_FALSE(onef64.matches(f64Zero));
-  EXPECT_TRUE(onef64.matches(f64One));
-
-  auto anyfp = Internal::makeMatcher<Internal::FloatLit>(
-    nullptr, Internal::Any<double>(nullptr));
-  EXPECT_FALSE(anyfp.matches(i32Zero));
-  EXPECT_FALSE(anyfp.matches(i32One));
-  EXPECT_TRUE(anyfp.matches(f32Zero));
-  EXPECT_TRUE(anyfp.matches(f32One));
-  EXPECT_FALSE(anyfp.matches(i64Zero));
-  EXPECT_FALSE(anyfp.matches(i64One));
-  EXPECT_TRUE(anyfp.matches(f64Zero));
-  EXPECT_TRUE(anyfp.matches(f64One));
-
-  auto onefp = Internal::makeMatcher<Internal::FloatLit>(
-    nullptr, Internal::Exact<double>(nullptr, 1));
-  EXPECT_FALSE(onefp.matches(i32Zero));
-  EXPECT_FALSE(onefp.matches(i32One));
-  EXPECT_FALSE(onefp.matches(f32Zero));
-  EXPECT_TRUE(onefp.matches(f32One));
-  EXPECT_FALSE(onefp.matches(i64Zero));
-  EXPECT_FALSE(onefp.matches(i64One));
-  EXPECT_FALSE(onefp.matches(f64Zero));
-  EXPECT_TRUE(onefp.matches(f64One));
-
-  auto number = Internal::NumberLit(1);
-  EXPECT_FALSE(number.matches(i32Zero));
-  EXPECT_TRUE(number.matches(i32One));
-  EXPECT_FALSE(number.matches(f32Zero));
-  EXPECT_TRUE(number.matches(f32One));
-  EXPECT_FALSE(number.matches(i64Zero));
-  EXPECT_TRUE(number.matches(i64One));
-  EXPECT_FALSE(number.matches(f64Zero));
-  EXPECT_TRUE(number.matches(f64One));
-
-  int64_t x = 0;
-  Literal xLit;
-  Literal imatched(int32_t(42));
-  EXPECT_TRUE(Internal::makeMatcher<Internal::IntLit>(&xLit, Internal::Any(&x))
-                .matches(imatched));
-  EXPECT_EQ(xLit, imatched);
-  EXPECT_EQ(x, 42);
-
-  double f = 0;
-  Literal fLit;
-  Literal fmatched(double(42));
-  EXPECT_TRUE(
-    Internal::makeMatcher<Internal::FloatLit>(&fLit, Internal::Any(&f))
-      .matches(fmatched));
-  EXPECT_EQ(fLit, fmatched);
-  EXPECT_EQ(f, 42.0);
-
-  Literal numLit;
-  Literal numMatched(1.0f);
-  EXPECT_TRUE(Internal::NumberLit(&numLit, 1).matches(numMatched));
-  EXPECT_EQ(numLit, numMatched);
-}
-
-TEST_F(MatchTest, InternalConst) {
-  Const* c = builder.makeConst(Literal(int32_t(42)));
-  Expression* constExpr = builder.makeConst(Literal(int32_t(43)));
+TEST_F(MatchTest, Constants) {
+  Expression* i32Zero = builder.makeConst(Literal(int32_t(0)));
+  Expression* i32One = builder.makeConst(Literal(int32_t(1)));
+  Expression* i32Two = builder.makeConst(Literal(int32_t(2)));
+  Expression* f32Zero = builder.makeConst(Literal(float(0)));
+  Expression* f32One = builder.makeConst(Literal(float(1)));
+  Expression* i64Zero = builder.makeConst(Literal(int64_t(0)));
+  Expression* i64One = builder.makeConst(Literal(int64_t(1)));
+  Expression* f64Zero = builder.makeConst(Literal(double(0)));
+  Expression* f64One = builder.makeConst(Literal(double(1)));
   Expression* nop = builder.makeNop();
 
-  Const* extractedConst = nullptr;
-  Literal extractedLit;
-  int32_t extractedInt = 0;
+  // bval
+  EXPECT_TRUE(matches(i32Zero, bval()));
+  EXPECT_TRUE(matches(i32One, bval()));
+  EXPECT_FALSE(matches(i32Two, bval()));
+  EXPECT_FALSE(matches(f32Zero, bval()));
+  EXPECT_FALSE(matches(i64Zero, bval()));
+  EXPECT_FALSE(matches(f64Zero, bval()));
+  EXPECT_FALSE(matches(nop, bval()));
+  EXPECT_TRUE(matches(i32Zero, bval(false)));
+  EXPECT_FALSE(matches(i32Zero, bval(true)));
+  EXPECT_TRUE(matches(i32One, bval(true)));
+  {
+    bool val = false;
+    EXPECT_TRUE(matches(i32One, bval(&val)));
+    EXPECT_TRUE(val);
+    EXPECT_FALSE(matches(i32Two, bval(&val)));
+    EXPECT_TRUE(val);
+  }
 
-  auto matcher = Internal::makeMatcher<Const*>(
-    &extractedConst,
-    Internal::makeMatcher<Internal::I32Lit>(&extractedLit,
-                                            Internal::Any(&extractedInt)));
+  // i32
+  EXPECT_TRUE(matches(i32Zero, i32()));
+  EXPECT_TRUE(matches(i32One, i32()));
+  EXPECT_FALSE(matches(f32Zero, i32()));
+  EXPECT_FALSE(matches(i64Zero, i32()));
+  EXPECT_FALSE(matches(f64Zero, i32()));
+  EXPECT_TRUE(matches(i32Zero, i32(0)));
+  EXPECT_TRUE(matches(i32One, i32(1)));
+  EXPECT_FALSE(matches(i32Zero, i32(1)));
+  {
+    int32_t val = 0;
+    Literal lit;
+    Const* c = nullptr;
+    EXPECT_TRUE(matches(i32Two, i32(&val)));
+    EXPECT_EQ(val, 2);
+    EXPECT_TRUE(matches(i32Two, i32(&lit)));
+    EXPECT_EQ(lit, Literal(int32_t(2)));
+    EXPECT_TRUE(matches(i32Two, i32(&c)));
+    EXPECT_EQ(c, i32Two);
+  }
 
-  EXPECT_TRUE(matcher.matches(c));
-  EXPECT_EQ(extractedConst, c);
-  EXPECT_EQ(extractedLit, Literal(int32_t(42)));
-  EXPECT_EQ(extractedInt, 42);
+  // i64
+  EXPECT_FALSE(matches(i32Zero, i64()));
+  EXPECT_TRUE(matches(i64Zero, i64()));
+  EXPECT_TRUE(matches(i64One, i64()));
+  EXPECT_FALSE(matches(f64Zero, i64()));
+  EXPECT_TRUE(matches(i64Zero, i64(0)));
+  EXPECT_TRUE(matches(i64One, i64(int64_t(1))));
+  EXPECT_FALSE(matches(i64Zero, i64(1)));
+  {
+    int64_t val = 0;
+    EXPECT_TRUE(matches(i64One, i64(&val)));
+    EXPECT_EQ(val, 1);
+  }
 
-  EXPECT_TRUE(matcher.matches(constExpr));
-  EXPECT_EQ(extractedConst, constExpr);
-  EXPECT_EQ(extractedLit, Literal(int32_t(43)));
-  EXPECT_EQ(extractedInt, 43);
+  // ival
+  EXPECT_TRUE(matches(i32Zero, ival()));
+  EXPECT_TRUE(matches(i32One, ival()));
+  EXPECT_FALSE(matches(f32Zero, ival()));
+  EXPECT_TRUE(matches(i64Zero, ival()));
+  EXPECT_TRUE(matches(i64One, ival()));
+  EXPECT_FALSE(matches(f64Zero, ival()));
+  EXPECT_TRUE(matches(i32Zero, ival(0)));
+  EXPECT_TRUE(matches(i32One, ival(1)));
+  EXPECT_TRUE(matches(i64One, ival(1)));
+  EXPECT_FALSE(matches(i64Zero, ival(1)));
+  EXPECT_FALSE(matches(f32One, ival(1)));
+  {
+    int64_t val = 0;
+    Literal lit;
+    Const* c = nullptr;
+    Expression* i32FortyTwo = builder.makeConst(Literal(int32_t(42)));
+    EXPECT_TRUE(matches(i32FortyTwo, ival(&val)));
+    EXPECT_EQ(val, 42);
+    EXPECT_TRUE(matches(i32FortyTwo, ival(&lit, 42)));
+    EXPECT_EQ(lit, Literal(int32_t(42)));
+    EXPECT_TRUE(matches(i32FortyTwo, ival(&c, 42)));
+    EXPECT_EQ(c, i32FortyTwo);
+    EXPECT_FALSE(matches(i32FortyTwo, ival(&c, 43)));
+  }
 
-  EXPECT_FALSE(matcher.matches(nop));
+  // f32
+  EXPECT_FALSE(matches(i32Zero, f32()));
+  EXPECT_TRUE(matches(f32Zero, f32()));
+  EXPECT_TRUE(matches(f32One, f32()));
+  EXPECT_FALSE(matches(f64Zero, f32()));
+  EXPECT_TRUE(matches(f32Zero, f32(0)));
+  EXPECT_TRUE(matches(f32One, f32(1.0f)));
+  EXPECT_FALSE(matches(f32Zero, f32(1.0f)));
+  {
+    float val = 0;
+    EXPECT_TRUE(matches(f32One, f32(&val)));
+    EXPECT_EQ(val, 1.0f);
+  }
+
+  // f64
+  EXPECT_FALSE(matches(f32Zero, f64()));
+  EXPECT_TRUE(matches(f64Zero, f64()));
+  EXPECT_TRUE(matches(f64One, f64()));
+  EXPECT_TRUE(matches(f64Zero, f64(0)));
+  EXPECT_TRUE(matches(f64One, f64(1.0)));
+  EXPECT_FALSE(matches(f64Zero, f64(1.0)));
+  {
+    double val = 0;
+    EXPECT_TRUE(matches(f64One, f64(&val)));
+    EXPECT_EQ(val, 1.0);
+  }
+
+  // fval
+  EXPECT_FALSE(matches(i32Zero, fval()));
+  EXPECT_TRUE(matches(f32Zero, fval()));
+  EXPECT_TRUE(matches(f32One, fval()));
+  EXPECT_TRUE(matches(f64Zero, fval()));
+  EXPECT_TRUE(matches(f64One, fval()));
+  EXPECT_TRUE(matches(f32One, fval(1)));
+  EXPECT_TRUE(matches(f64One, fval(1)));
+  EXPECT_FALSE(matches(f64Zero, fval(1)));
+  EXPECT_FALSE(matches(i32One, fval(1)));
+  {
+    double val = 0;
+    Literal lit;
+    Const* c = nullptr;
+    Expression* f64FortyTwo = builder.makeConst(Literal(double(42)));
+    EXPECT_TRUE(matches(f64FortyTwo, fval(&val)));
+    EXPECT_EQ(val, 42.0);
+    EXPECT_TRUE(matches(f64FortyTwo, fval(&lit, 42.0)));
+    EXPECT_EQ(lit, Literal(double(42)));
+    EXPECT_TRUE(matches(f64FortyTwo, fval(&c, 42.0)));
+    EXPECT_EQ(c, f64FortyTwo);
+  }
+
+  // constant
+  EXPECT_TRUE(matches(i32Zero, constant()));
+  EXPECT_TRUE(matches(f64One, constant()));
+  EXPECT_FALSE(matches(nop, constant()));
+  EXPECT_FALSE(matches(i32Zero, constant(1)));
+  EXPECT_TRUE(matches(i32One, constant(1)));
+  EXPECT_TRUE(matches(f32One, constant(1)));
+  EXPECT_TRUE(matches(i64One, constant(1)));
+  EXPECT_TRUE(matches(f64One, constant(1)));
+  EXPECT_FALSE(matches(f32Zero, constant(1)));
+  {
+    Literal lit;
+    Const* c = nullptr;
+    EXPECT_TRUE(matches(f32One, constant(&lit, 1)));
+    EXPECT_EQ(lit, Literal(float(1)));
+    EXPECT_TRUE(matches(f32One, constant(&c, 1)));
+    EXPECT_EQ(c, f32One);
+  }
 }
 
-TEST_F(MatchTest, InternalUnary) {
+TEST_F(MatchTest, Unary) {
   Expression* eqz32 =
     builder.makeUnary(EqZInt32, builder.makeConst(Literal(int32_t(0))));
   Expression* eqz64 =
@@ -367,54 +215,33 @@ TEST_F(MatchTest, InternalUnary) {
     builder.makeUnary(ClzInt32, builder.makeConst(Literal(int32_t(0))));
   Expression* nop = builder.makeNop();
 
-  // Unary*
   Unary* out = nullptr;
   UnaryOp op;
 
-  auto unMatcher = Internal::makeMatcher<Unary*>(
-    &out, Internal::Any<UnaryOp>(&op), Internal::Any<Expression*>(nullptr));
-  EXPECT_TRUE(unMatcher.matches(eqz32));
-  EXPECT_EQ(out, eqz32);
-  EXPECT_EQ(op, EqZInt32);
-  EXPECT_TRUE(unMatcher.matches(eqz64));
-  EXPECT_EQ(out, eqz64);
-  EXPECT_EQ(op, EqZInt64);
-  EXPECT_TRUE(unMatcher.matches(clz));
-  EXPECT_EQ(out, clz);
-  EXPECT_EQ(op, ClzInt32);
-  EXPECT_FALSE(unMatcher.matches(nop));
-
   EXPECT_TRUE(matches(clz, unary(any())));
+  EXPECT_FALSE(matches(nop, unary(any())));
   EXPECT_TRUE(matches(eqz64, unary(&out, any())));
   EXPECT_EQ(out, eqz64);
   EXPECT_TRUE(matches(eqz32, unary(&op, any())));
   EXPECT_EQ(op, EqZInt32);
 
-  // Internal::UnaryOpKindT
   out = nullptr;
-
-  auto eqz32Matcher = Internal::makeMatcher<Internal::UnaryOpKindT>(
-    &out, EqZInt32, Internal::Any<Expression*>(nullptr));
-  EXPECT_TRUE(eqz32Matcher.matches(eqz32));
+  EXPECT_TRUE(matches(eqz32, unary(&out, EqZInt32, any())));
   EXPECT_EQ(out, eqz32);
-  EXPECT_FALSE(eqz32Matcher.matches(eqz64));
-  EXPECT_FALSE(eqz32Matcher.matches(clz));
-  EXPECT_FALSE(eqz32Matcher.matches(nop));
+  EXPECT_FALSE(matches(eqz64, unary(EqZInt32, any())));
+  EXPECT_FALSE(matches(clz, unary(EqZInt32, any())));
+  EXPECT_FALSE(matches(nop, unary(EqZInt32, any())));
 
-  // Internal::AbstractUnaryOpKind
   out = nullptr;
-
-  auto eqzMatcher = Internal::makeMatcher<Internal::AbstractUnaryOpKind>(
-    &out, Abstract::EqZ, Internal::Any<Expression*>(nullptr));
-  EXPECT_TRUE(eqzMatcher.matches(eqz32));
+  EXPECT_TRUE(matches(eqz32, unary(&out, Abstract::EqZ, any())));
   EXPECT_EQ(out, eqz32);
-  EXPECT_TRUE(eqzMatcher.matches(eqz64));
+  EXPECT_TRUE(matches(eqz64, unary(&out, Abstract::EqZ, any())));
   EXPECT_EQ(out, eqz64);
-  EXPECT_FALSE(eqzMatcher.matches(clz));
-  EXPECT_FALSE(eqzMatcher.matches(nop));
+  EXPECT_FALSE(matches(clz, unary(Abstract::EqZ, any())));
+  EXPECT_FALSE(matches(nop, unary(Abstract::EqZ, any())));
 }
 
-TEST_F(MatchTest, InternalBinary) {
+TEST_F(MatchTest, Binary) {
   Expression* eq32 = builder.makeBinary(EqInt32,
                                         builder.makeConst(Literal(int32_t(0))),
                                         builder.makeConst(Literal(int32_t(0))));
@@ -426,72 +253,35 @@ TEST_F(MatchTest, InternalBinary) {
                                        builder.makeConst(Literal(int32_t(0))));
   Expression* nop = builder.makeNop();
 
-  // Binary*
   Binary* out = nullptr;
   BinaryOp op;
 
-  auto binMatcher =
-    Internal::makeMatcher<Binary*>(&out,
-                                   Internal::Any<BinaryOp>(&op),
-                                   Internal::Any<Expression*>(nullptr),
-                                   Internal::Any<Expression*>(nullptr));
-  EXPECT_TRUE(binMatcher.matches(eq32));
-  EXPECT_EQ(out, eq32);
-  EXPECT_EQ(op, EqInt32);
-  EXPECT_TRUE(binMatcher.matches(eq64));
-  EXPECT_EQ(out, eq64);
-  EXPECT_EQ(op, EqInt64);
-  EXPECT_TRUE(binMatcher.matches(add));
-  EXPECT_EQ(out, add);
-  EXPECT_EQ(op, AddInt32);
-  EXPECT_FALSE(binMatcher.matches(nop));
-
   EXPECT_TRUE(matches(add, binary(any(), any())));
+  EXPECT_FALSE(matches(nop, binary(any(), any())));
   EXPECT_TRUE(matches(eq64, binary(&out, any(), any())));
   EXPECT_EQ(out, eq64);
   EXPECT_TRUE(matches(eq32, binary(&op, any(), any())));
   EXPECT_EQ(op, EqInt32);
 
-  // Internal::BinaryOpKindT
   out = nullptr;
-
-  auto eq32Matcher = Internal::makeMatcher<Internal::BinaryOpKindT>(
-    &out,
-    EqInt32,
-    Internal::Any<Expression*>(nullptr),
-    Internal::Any<Expression*>(nullptr));
-  EXPECT_TRUE(eq32Matcher.matches(eq32));
+  EXPECT_TRUE(matches(eq32, binary(&out, EqInt32, any(), any())));
   EXPECT_EQ(out, eq32);
-  EXPECT_FALSE(eq32Matcher.matches(eq64));
-  EXPECT_FALSE(eq32Matcher.matches(add));
-  EXPECT_FALSE(eq32Matcher.matches(nop));
+  EXPECT_FALSE(matches(eq64, binary(EqInt32, any(), any())));
+  EXPECT_FALSE(matches(add, binary(EqInt32, any(), any())));
+  EXPECT_FALSE(matches(nop, binary(EqInt32, any(), any())));
 
-  // Internal::AbstractBinaryOpKind
   out = nullptr;
-
-  auto eqMatcher = Internal::makeMatcher<Internal::AbstractBinaryOpKind>(
-    &out,
-    Abstract::Eq,
-    Internal::Any<Expression*>(nullptr),
-    Internal::Any<Expression*>(nullptr));
-  EXPECT_TRUE(eqMatcher.matches(eq32));
+  EXPECT_TRUE(matches(eq32, binary(&out, Abstract::Eq, any(), any())));
   EXPECT_EQ(out, eq32);
-  EXPECT_TRUE(eqMatcher.matches(eq64));
+  EXPECT_TRUE(matches(eq64, binary(&out, Abstract::Eq, any(), any())));
   EXPECT_EQ(out, eq64);
-  EXPECT_FALSE(eqMatcher.matches(add));
-  EXPECT_FALSE(eqMatcher.matches(nop));
+  EXPECT_FALSE(matches(add, binary(Abstract::Eq, any(), any())));
+  EXPECT_FALSE(matches(nop, binary(Abstract::Eq, any(), any())));
 }
 
-TEST_F(MatchTest, InternalSelect) {
+TEST_F(MatchTest, Select) {
   auto zero = [&]() { return builder.makeConst(Literal(int32_t(0))); };
   auto one = [&]() { return builder.makeConst(Literal(int32_t(1))); };
-
-  auto constMatcher = [](int32_t c) {
-    return Internal::makeMatcher<Const*>(
-      nullptr,
-      Internal::makeMatcher<Internal::I32Lit>(
-        nullptr, Internal::Exact<int32_t>(nullptr, c)));
-  };
 
   // NB: `makeSelect` takes the condition first for some reason
   Expression* leftOne = builder.makeSelect(zero(), one(), zero());
@@ -500,32 +290,39 @@ TEST_F(MatchTest, InternalSelect) {
 
   Select* out = nullptr;
 
-  auto zeroesMatcher = Internal::makeMatcher<Select*>(
-    &out, constMatcher(0), constMatcher(0), constMatcher(0));
-  EXPECT_FALSE(zeroesMatcher.matches(leftOne));
-  EXPECT_FALSE(zeroesMatcher.matches(rightOne));
-  EXPECT_FALSE(zeroesMatcher.matches(condOne));
+  EXPECT_FALSE(matches(leftOne, select(&out, i32(0), i32(0), i32(0))));
+  EXPECT_FALSE(matches(rightOne, select(&out, i32(0), i32(0), i32(0))));
+  EXPECT_FALSE(matches(condOne, select(&out, i32(0), i32(0), i32(0))));
 
-  auto leftMatcher = Internal::makeMatcher<Select*>(
-    &out, constMatcher(1), constMatcher(0), constMatcher(0));
-  EXPECT_TRUE(leftMatcher.matches(leftOne));
+  EXPECT_TRUE(matches(leftOne, select(&out, i32(1), i32(0), i32(0))));
   EXPECT_EQ(out, leftOne);
-  EXPECT_FALSE(leftMatcher.matches(rightOne));
-  EXPECT_FALSE(leftMatcher.matches(condOne));
+  EXPECT_FALSE(matches(rightOne, select(i32(1), i32(0), i32(0))));
+  EXPECT_FALSE(matches(condOne, select(i32(1), i32(0), i32(0))));
 
-  auto rightMatcher = Internal::makeMatcher<Select*>(
-    &out, constMatcher(0), constMatcher(1), constMatcher(0));
-  EXPECT_FALSE(rightMatcher.matches(leftOne));
-  EXPECT_TRUE(rightMatcher.matches(rightOne));
+  EXPECT_FALSE(matches(leftOne, select(i32(0), i32(1), i32(0))));
+  EXPECT_TRUE(matches(rightOne, select(&out, i32(0), i32(1), i32(0))));
   EXPECT_EQ(out, rightOne);
-  EXPECT_FALSE(rightMatcher.matches(condOne));
+  EXPECT_FALSE(matches(condOne, select(i32(0), i32(1), i32(0))));
 
-  auto condMatcher = Internal::makeMatcher<Select*>(
-    &out, constMatcher(0), constMatcher(0), constMatcher(1));
-  EXPECT_FALSE(condMatcher.matches(leftOne));
-  EXPECT_FALSE(condMatcher.matches(rightOne));
-  EXPECT_TRUE(condMatcher.matches(condOne));
+  EXPECT_FALSE(matches(leftOne, select(i32(0), i32(0), i32(1))));
+  EXPECT_FALSE(matches(rightOne, select(i32(0), i32(0), i32(1))));
+  EXPECT_TRUE(matches(condOne, select(&out, i32(0), i32(0), i32(1))));
   EXPECT_EQ(out, condOne);
+}
+
+TEST_F(MatchTest, Local) {
+  Expression* lg = builder.makeLocalGet(3, Type::i32);
+  Expression* nop = builder.makeNop();
+
+  Index idx = 0;
+  LocalGet* out = nullptr;
+
+  EXPECT_TRUE(matches(lg, local()));
+  EXPECT_FALSE(matches(nop, local()));
+  EXPECT_TRUE(matches(lg, local(&idx)));
+  EXPECT_EQ(idx, 3U);
+  EXPECT_TRUE(matches(lg, local(&out)));
+  EXPECT_EQ(out, lg);
 }
 
 TEST_F(MatchTest, If) {
@@ -629,6 +426,17 @@ TEST_F(MatchTest, RefTest) {
   EXPECT_FALSE(matches(testNull, refTest(&out, nonNullEq, any())));
 
   EXPECT_FALSE(matches(nop, refTest(any())));
+}
+
+TEST_F(MatchTest, CustomMatcher) {
+  auto isNop = [](Expression* expr) { return expr->is<Nop>(); };
+  Expression* nop = builder.makeNop();
+  Expression* zero = builder.makeConst(Literal(int32_t(0)));
+  Expression* bin = builder.makeBinary(AddInt32, nop, zero);
+
+  EXPECT_TRUE(matches(nop, isNop));
+  EXPECT_FALSE(matches(zero, isNop));
+  EXPECT_TRUE(matches(bin, binary(AddInt32, isNop, i32(0))));
 }
 
 } // namespace

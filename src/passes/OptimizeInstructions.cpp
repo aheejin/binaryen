@@ -197,19 +197,6 @@ struct FinalOptimizer : public PostWalker<FinalOptimizer> {
 
 } // anonymous namespace
 
-// Create a custom matcher for checking side effects
-template<class Opt> struct PureMatcherKind {};
-template<class Opt>
-struct Match::Internal::KindTypeRegistry<PureMatcherKind<Opt>> {
-  using matched_t = Expression*;
-  using data_t = Opt*;
-};
-template<class Opt> struct Match::Internal::MatchSelf<PureMatcherKind<Opt>> {
-  bool operator()(Expression* curr, Opt* opt) {
-    return !opt->effects(curr).hasSideEffects();
-  }
-};
-
 // Main pass class
 struct OptimizeInstructions
   : public WalkerPass<PostWalker<OptimizeInstructions>>,
@@ -310,9 +297,16 @@ struct OptimizeInstructions
     return Properties::getFallthroughType(curr, getPassOptions(), *getModule());
   }
 
-  decltype(auto) pure(Expression** binder) {
-    using namespace Match::Internal;
-    return Matcher<PureMatcherKind<OptimizeInstructions>>(binder, this);
+  auto pure(Expression** binder) {
+    return [this, binder](Expression* curr) {
+      if (effects(curr).hasSideEffects()) {
+        return false;
+      }
+      if (binder) {
+        *binder = curr;
+      }
+      return true;
+    };
   }
 
   bool canReorder(Expression* a, Expression* b) {
