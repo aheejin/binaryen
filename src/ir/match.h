@@ -23,7 +23,7 @@
 #define wasm_ir_match_h
 
 #include <concepts>
-#include <optional>
+#include <cstddef>
 
 #include "ir/abstract.h"
 #include "wasm.h"
@@ -192,68 +192,63 @@ struct FloatTrait {
 template<typename Trait> struct ConstMatcher {
   using Val = typename Trait::Val;
 
-  static auto make(Const** constBinder,
-                   Literal* litBinder,
-                   Val* valBinder,
-                   std::optional<Val> expected) {
+  template<typename Binder = std::nullptr_t, typename Expected = std::nullptr_t>
+  static auto make(Binder binder = nullptr, Expected expected = nullptr) {
     return [=](Expression* expr) {
       auto* c = expr->dynCast<Const>();
       if (!c || !Trait::matchType(c->value)) {
         return false;
       }
-      Val val = Trait::getVal(c->value);
-      if (expected && val != *expected) {
-        return false;
+      if constexpr (!std::same_as<Expected, std::nullptr_t>) {
+        if (Trait::getVal(c->value) != expected) {
+          return false;
+        }
       }
-      bind(constBinder, c);
-      bind(litBinder, c->value);
-      bind(valBinder, val);
+      if constexpr (std::same_as<Binder, Const**>) {
+        bind(binder, c);
+      } else if constexpr (std::same_as<Binder, Literal*>) {
+        bind(binder, c->value);
+      } else if constexpr (std::same_as<Binder, Val*>) {
+        bind(binder, Trait::getVal(c->value));
+      }
       return true;
     };
   }
 
-  auto operator()() const {
-    return make(nullptr, nullptr, nullptr, std::nullopt);
-  }
-  auto operator()(Val x) const { return make(nullptr, nullptr, nullptr, x); }
+  auto operator()() const { return make(); }
+  auto operator()(Val x) const { return make(nullptr, x); }
   // Disambiguate literal 0, which could otherwise be interpreted as a pointer.
   auto operator()(int x) const
     requires(!std::same_as<Val, int> && !std::same_as<Val, bool>)
   {
     return (*this)(Val(x));
   }
-  auto operator()(Val* binder) const {
-    return make(nullptr, nullptr, binder, std::nullopt);
-  }
-  auto operator()(Literal* binder) const {
-    return make(nullptr, binder, nullptr, std::nullopt);
-  }
-  auto operator()(Const** binder) const {
-    return make(binder, nullptr, nullptr, std::nullopt);
-  }
-  auto operator()(Literal* binder, Val x) const {
-    return make(nullptr, binder, nullptr, x);
-  }
-  auto operator()(Const** binder, Val x) const {
-    return make(binder, nullptr, nullptr, x);
-  }
+  auto operator()(Val* binder) const { return make(binder); }
+  auto operator()(Literal* binder) const { return make(binder); }
+  auto operator()(Const** binder) const { return make(binder); }
+  auto operator()(Literal* binder, Val x) const { return make(binder, x); }
+  auto operator()(Const** binder, Val x) const { return make(binder, x); }
 };
 
-inline auto matchConstant(Const** constBinder,
-                          Literal* litBinder,
-                          std::optional<int32_t> expected) {
+template<typename Binder = std::nullptr_t, typename Expected = std::nullptr_t>
+inline auto matchConstant(Binder binder = nullptr,
+                          Expected expected = nullptr) {
   return [=](Expression* expr) {
     auto* c = expr->dynCast<Const>();
     if (!c) {
       return false;
     }
-    if (expected &&
-        (!c->value.type.isNumber() ||
-         Literal::makeFromInt32(*expected, c->value.type) != c->value)) {
-      return false;
+    if constexpr (!std::same_as<Expected, std::nullptr_t>) {
+      if (!c->value.type.isNumber() ||
+          Literal::makeFromInt32(expected, c->value.type) != c->value) {
+        return false;
+      }
     }
-    bind(constBinder, c);
-    bind(litBinder, c->value);
+    if constexpr (std::same_as<Binder, Const**>) {
+      bind(binder, c);
+    } else if constexpr (std::same_as<Binder, Literal*>) {
+      bind(binder, c->value);
+    }
     return true;
   };
 }
@@ -289,17 +284,24 @@ inline auto matchBinary(Binary** binder,
   };
 }
 
-inline auto matchRefTest(RefTest** binder,
-                         Type* typeBinder,
-                         std::optional<Type> expectedType,
-                         Matcher auto ref) {
+template<typename Binder = std::nullptr_t, typename TypeSpec = std::nullptr_t>
+inline auto matchRefTest(Binder binder, TypeSpec typeSpec, Matcher auto ref) {
   return [=](Expression* expr) {
     auto* curr = expr->dynCast<RefTest>();
-    if (!curr || (expectedType && curr->castType != *expectedType)) {
+    if (!curr) {
       return false;
     }
-    bind(binder, curr);
-    bind(typeBinder, curr->castType);
+    if constexpr (std::same_as<TypeSpec, Type>) {
+      if (curr->castType != typeSpec) {
+        return false;
+      }
+    }
+    if constexpr (std::same_as<Binder, RefTest**>) {
+      bind(binder, curr);
+    }
+    if constexpr (std::same_as<TypeSpec, Type*>) {
+      bind(typeSpec, curr->castType);
+    }
     return ref(curr->ref);
   };
 }
@@ -316,23 +318,17 @@ inline constexpr Internal::ConstMatcher<Internal::F64Trait> f64{};
 inline constexpr Internal::ConstMatcher<Internal::IntTrait> ival{};
 inline constexpr Internal::ConstMatcher<Internal::FloatTrait> fval{};
 
-inline auto constant() {
-  return Internal::matchConstant(nullptr, nullptr, std::nullopt);
-}
-inline auto constant(int x) {
-  return Internal::matchConstant(nullptr, nullptr, x);
-}
+inline auto constant() { return Internal::matchConstant(); }
+inline auto constant(int x) { return Internal::matchConstant(nullptr, x); }
 inline auto constant(Literal* binder) {
-  return Internal::matchConstant(nullptr, binder, std::nullopt);
+  return Internal::matchConstant(binder);
 }
-inline auto constant(Const** binder) {
-  return Internal::matchConstant(binder, nullptr, std::nullopt);
-}
+inline auto constant(Const** binder) { return Internal::matchConstant(binder); }
 inline auto constant(Literal* binder, int32_t x) {
-  return Internal::matchConstant(nullptr, binder, x);
+  return Internal::matchConstant(binder, x);
 }
 inline auto constant(Const** binder, int32_t x) {
-  return Internal::matchConstant(binder, nullptr, x);
+  return Internal::matchConstant(binder, x);
 }
 
 inline auto any(Expression** binder = nullptr) {
@@ -484,22 +480,22 @@ inline auto refIsNull(RefIsNull** binder, Matcher auto value) {
 inline auto refIsNull(Matcher auto value) { return refIsNull(nullptr, value); }
 
 inline auto refTest(Matcher auto s) {
-  return Internal::matchRefTest(nullptr, nullptr, std::nullopt, s);
+  return Internal::matchRefTest(nullptr, nullptr, s);
 }
 inline auto refTest(RefTest** binder, Matcher auto s) {
-  return Internal::matchRefTest(binder, nullptr, std::nullopt, s);
+  return Internal::matchRefTest(binder, nullptr, s);
 }
 inline auto refTest(RefTest** binder, Type* typeBinder, Matcher auto s) {
-  return Internal::matchRefTest(binder, typeBinder, std::nullopt, s);
+  return Internal::matchRefTest(binder, typeBinder, s);
 }
 inline auto refTest(RefTest** binder, Type type, Matcher auto s) {
-  return Internal::matchRefTest(binder, nullptr, type, s);
+  return Internal::matchRefTest(binder, type, s);
 }
 inline auto refTest(Type* binder, Matcher auto s) {
-  return refTest(nullptr, binder, s);
+  return Internal::matchRefTest(nullptr, binder, s);
 }
 inline auto refTest(Type type, Matcher auto s) {
-  return refTest(nullptr, type, s);
+  return Internal::matchRefTest(nullptr, type, s);
 }
 
 } // namespace wasm::Match
