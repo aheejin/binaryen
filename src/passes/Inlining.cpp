@@ -43,6 +43,7 @@
 #include "ir/names.h"
 #include "ir/properties.h"
 #include "ir/return-utils.h"
+#include "ir/split-manifest.h"
 #include "ir/type-updating.h"
 #include "ir/utils.h"
 #include "parsing.h"
@@ -321,6 +322,18 @@ struct InliningState {
   std::unordered_map<Name, InliningMode> inlinableFunctions;
   // function name => actions that can be performed in it
   std::unordered_map<Name, std::vector<InliningAction>> actionsForFunction;
+  std::shared_ptr<const SplitManifest> splitManifest;
+
+  bool canInlineInto(Name caller, Name callee) const {
+    if (splitManifest && splitManifest->isSecondaryFunc(callee)) {
+      // Do not inline deferred secondary functions across module boundaries, as
+      // that violates deferred loading order and pulls deferred code, globals,
+      // and imports into other modules.
+      return splitManifest->getFuncOwner(caller) ==
+             splitManifest->getFuncOwner(callee);
+    }
+    return true;
+  }
 };
 
 struct Planner : public WalkerPass<TryDepthWalker<Planner>> {
@@ -349,7 +362,8 @@ struct Planner : public WalkerPass<TryDepthWalker<Planner>> {
       isUnreachable = curr->type == Type::unreachable;
     }
     if (state->inlinableFunctions.contains(curr->target) && !isUnreachable &&
-        curr->target != getFunction()->name) {
+        curr->target != getFunction()->name &&
+        state->canInlineInto(getFunction()->name, curr->target)) {
       // can't add a new element in parallel
       assert(state->actionsForFunction.contains(getFunction()->name));
       state->actionsForFunction[getFunction()->name].emplace_back(
@@ -1386,6 +1400,7 @@ struct Inlining : public Pass {
   void iteration(std::unordered_set<Function*>& inlinedInto) {
     // decide which to inline
     InliningState state;
+    state.splitManifest = SplitManifest::load(getPassOptions());
     ModuleUtils::iterDefinedFunctions(*module, [&](Function* func) {
       InliningMode inliningMode = getInliningMode(func->name);
       assert(inliningMode != InliningMode::Unknown);
